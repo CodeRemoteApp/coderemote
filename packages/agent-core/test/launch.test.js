@@ -14,6 +14,7 @@ let tmp;
 let root;
 let uploads;
 let fakeClaude;
+let fakeCodex;
 let server;
 let hub;
 let baseUrl;
@@ -27,15 +28,21 @@ before(async () => {
 	await fs.mkdir(path.join(root, PROJECT), { recursive: true });
 	// Records where and how it was started, then stays up like Claude Code would.
 	fakeClaude = path.join(tmp, 'fake claude');
+	fakeCodex = path.join(tmp, 'fake codex');
 	if (isWindows) {
 		// A batch file, like npm's claude.cmd, in front of a script doing the same.
 		const script = path.join(tmp, 'fake-claude.mjs');
 		const record = `[process.cwd(), 'classic=' + (process.env.CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN ?? ''), ...process.argv.slice(2)].join('\\n') + '\\n'`;
 		await fs.writeFile(script, `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(tmp)} + '/launched-' + process.pid, ${record});\nsetTimeout(() => {}, 30_000);\n`);
 		fakeClaude += '.cmd';
-		await fs.writeFile(fakeClaude, `@"${process.execPath}" "${script}" %*\r\n`);
+		fakeCodex += '.cmd';
+		for (const [file, help] of [[fakeClaude, 'Usage: codex'], [fakeCodex, '      --no-daemon']]) {
+			await fs.writeFile(file, `@if "%~1"=="--help" (\r\n@echo ${help}\r\n@exit /b 0\r\n)\r\n@"${process.execPath}" "${script}" %*\r\n`);
+		}
 	} else {
-		await fs.writeFile(fakeClaude, `#!/bin/sh\n{ pwd; echo "classic=$CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"; for a in "$@"; do echo "$a"; done; } > "${tmp}/launched-$$"\nexec sleep 30\n`, { mode: 0o755 });
+		for (const [file, help] of [[fakeClaude, 'Usage: codex'], [fakeCodex, '      --no-daemon']]) {
+			await fs.writeFile(file, `#!/bin/sh\nif [ "$1" = --help ]; then printf '%s\\n' '${help}'; exit 0; fi\n{ pwd; echo "classic=$CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"; for a in "$@"; do echo "$a"; done; } > "${tmp}/launched-$$"\nexec sleep 30\n`, { mode: 0o755 });
+		}
 	}
 	hub = new AgentHub({ startTimeout: 300, transcript: async () => [] });
 	server = createAgentServer({ token, root, hookSecret, uploadsDir: uploads, claudeCommand: fakeClaude, pluginInstalled: async () => true, agents: hub });
@@ -119,9 +126,147 @@ test('resumes only sessions no process runs any more', async () => {
 	const { status, body } = await launch({ resume: id });
 	assert.equal(status, 200);
 	assert.equal(body.session.id, id);
-	assert.equal(hub.session(id).state, 'running');
+	assert.deepEqual([body.session.state, body.session.starting, body.session.turnStartedAt], ['idle', true, null]);
 	const [, , ...args] = await launchedArgs();
 	assert.deepEqual(args.slice(0, 2), ['--resume', id]);
+	assert.ok(await until(() => hub.session(id)?.error?.includes('taking longer to resume')));
+	assert.equal(hub.session(id).terminal, body.terminal);
+	assert.equal((await launch({ resume: id })).status, 409, 'retry cannot spawn a second Claude while the first is opening');
+	const prompt = await fetch(`${baseUrl}/api/agents/prompt`, {
+		method: 'POST', headers: { authorization: `Bearer ${token}` },
+		body: JSON.stringify({ session: id, text: 'Do not type into a startup dialog' }),
+	});
+	assert.equal(prompt.status, 409);
+	await hook({ session_id: id, cwd: root, hook_event_name: 'SessionStart', source: 'resume' }, body.terminal);
+	assert.deepEqual([hub.session(id).state, hub.session(id).starting, hub.session(id).error], ['idle', false, null]);
+	await hook({ session_id: id, cwd: root, hook_event_name: 'UserPromptSubmit', prompt: 'Continue' }, body.terminal);
+	assert.equal(hub.session(id).state, 'running');
+	assert.ok(hub.session(id).turnStartedAt > 0);
+});
+
+test('shows saved Claude history before launch and keeps it when resuming', async (t) => {
+	const claudeHome = path.join(tmp, 'recent-claude');
+	const project = path.join(claudeHome, 'projects', root.replace(/[^a-zA-Z0-9]/g, '-'));
+	const id = '746e3fc9-6a35-4494-b536-6d4af9608205';
+	const stale = '9acb85cb-4a70-446e-a572-480d53f27ee0';
+	await fs.mkdir(project, { recursive: true });
+	const transcript = path.join(project, `${id}.jsonl`);
+	await fs.writeFile(transcript, [
+		{ type: 'user', cwd: root, message: { content: 'Continue with Claude' } },
+		{ type: 'assistant', message: { content: [{ type: 'text', text: 'The previous reply' }] } },
+	].map((record) => JSON.stringify(record) + '\n').join(''));
+	const local = createAgentServer({
+		token, root, hookSecret, claudeHome, codexHome: path.join(tmp, 'empty-codex'),
+		claudeCommand: fakeClaude, pluginInstalled: async () => true,
+		sessionStore: {
+			load: () => [{ id: stale, agent: 'claude', cwd: root, title: 'Missing history', state: 'idle', transcriptPath: path.join(project, `${stale}.jsonl`) }],
+			save() {},
+		},
+	});
+	await new Promise((r) => local.listen(0, '127.0.0.1', r));
+	t.after(async () => { await local.killAllSessions(); local.close(); });
+	const url = `http://127.0.0.1:${local.address().port}/api/agents`;
+	const headers = { authorization: `Bearer ${token}` };
+	const get = (route, params = {}) => fetch(`${url}/${route}?${new URLSearchParams(params)}`, { headers });
+	const query = { session: id, savedClaudeDirectory: root, limit: 1 };
+	const recent = await (await get('recent')).json();
+	assert.equal(recent.sessions[0]?.id, id);
+	const page = await (await get('timeline', query)).json();
+	assert.deepEqual(page.entries.map((entry) => entry.text), ['The previous reply']);
+	assert.equal(page.more, true);
+	const older = await (await get('timeline', { ...query, before: page.entries[0].seq })).json();
+	assert.deepEqual(older.entries.map((entry) => entry.text), ['Continue with Claude']);
+	assert.equal(older.more, false);
+	assert.equal((await get('timeline', { ...query, savedClaudeDirectory: tmp })).status, 403);
+	assert.equal((await get('timeline', { ...query, session: stale })).status, 404);
+	await get('timeline', { session: stale });
+	const before = await (await get('sessions')).json();
+	assert.deepEqual(before.sessions.map((session) => [session.id, session.state, session.historyMissing]), [[stale, 'ended', true]]);
+
+	const resume = (session) => fetch(`${url}/sessions`, { method: 'POST', headers, body: JSON.stringify({ agent: 'claude', cwd: root, resume: session }) });
+	assert.equal((await resume(stale)).status, 404);
+	const response = await resume(id);
+	assert.equal(response.status, 200);
+	const { session } = await response.json();
+	assert.equal(session.title, 'Continue with Claude');
+	assert.deepEqual((await launchedArgs()).slice(2, 4), ['--resume', id]);
+	const live = await (await get('timeline', { session: id })).json();
+	assert.deepEqual(live.entries.map((entry) => entry.text), ['Continue with Claude', 'The previous reply']);
+
+	await fetch(`${url}/hook?agent=claude`, {
+		method: 'POST', headers: { [HOOK_SECRET_HEADER]: hookSecret },
+		body: JSON.stringify({ session_id: id, hook_event_name: 'SessionEnd', reason: 'other' }),
+	});
+	await fs.appendFile(transcript, JSON.stringify({ type: 'user', cwd: root, message: { content: 'Later prompt' } }) + '\n');
+	assert.equal((await resume(id)).status, 200);
+	await launchedArgs();
+	const resumed = await (await get('timeline', { session: id })).json();
+	assert.deepEqual(resumed.entries.map((entry) => entry.text), ['Continue with Claude', 'The previous reply', 'Later prompt']);
+	assert.ok(resumed.entries[0].seq > live.next);
+});
+
+test('finds a previous Codex conversation without hooks and resumes it just once', async (t) => {
+	const codexHome = path.join(tmp, 'recent-codex');
+	const dir = path.join(root, PROJECT);
+	const store = path.join(codexHome, 'sessions', '2026', '10', '31');
+	const id = '85d61c43-30ea-4069-aeab-61010e3ac934';
+	await fs.mkdir(store, { recursive: true });
+	await fs.writeFile(path.join(store, `rollout-${id}.jsonl`), [
+		{ type: 'session_meta', payload: { id, cwd: dir, source: 'vscode' } },
+		{ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context/>'.padEnd(200_000, 'x') }] } },
+		{ type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Continue this' }] } },
+		{ type: 'response_item', payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'This answer was saved.' }] } },
+	].map((r) => JSON.stringify(r)).join('\n') + '\n');
+	const codexHub = new AgentHub();
+	const other = createAgentServer({
+		token, root, codexHome, claudeHome: path.join(tmp, 'empty-claude'),
+		codexCommand: fakeCodex, pluginInstalled: async () => true, agents: codexHub,
+	});
+	await new Promise((r) => other.listen(0, '127.0.0.1', r));
+	t.after(async () => {
+		await other.killAllSessions();
+		other.close();
+	});
+	const url = `http://127.0.0.1:${other.address().port}/api/agents`;
+	const headers = { authorization: `Bearer ${token}` };
+	const sessions = async (route) => (await (await fetch(`${url}/${route}`, { headers })).json()).sessions;
+	assert.deepEqual(await sessions('sessions'), []);
+	const [recent] = await sessions('recent');
+	assert.deepEqual([recent.id, recent.agent, recent.cwd, recent.title], [id, 'codex', dir, 'Continue this']);
+	const resume = (replaceTerminal) => fetch(`${url}/sessions`, {
+		method: 'POST', headers, body: JSON.stringify({ agent: recent.agent, cwd: recent.cwd, resume: recent.id, replaceTerminal }),
+	});
+	const results = await Promise.all([resume(), resume()]);
+	assert.deepEqual(results.map((res) => res.status).sort(), [200, 409]);
+	const launched = await results.find((res) => res.ok).json();
+	assert.equal(launched.session.title, recent.title);
+	const timeline = await (await fetch(`${url}/timeline?session=${id}`, { headers })).json();
+	assert.deepEqual(timeline.entries.map(({ kind, text }) => [kind, text]), [
+		['prompt', 'Continue this'], ['assistant', 'This answer was saved.'],
+	]);
+	const [cwd, , ...args] = await launchedArgs();
+	assert.equal(await fs.realpath(cwd), await fs.realpath(dir));
+	assert.deepEqual(args, ['--no-daemon', 'resume', id, '-a', 'on-request']);
+	assert.deepEqual(await sessions('recent'), []);
+
+	// Ratatui can split the banner across writes and use cursor movement instead of spaces.
+	codexHub.terminalOutput(launched.terminal, Buffer.from('\x1b[1mThis conversation is open in another app\x1b[0m'));
+	codexHub.terminalOutput(launched.terminal, Buffer.from('\x1b[3;4HClose it there and press R\x1b[1Cto continue here.'));
+	assert.equal((await sessions('sessions'))[0].resumeConflict, true);
+	const prompt = await fetch(`${url}/prompt`, { method: 'POST', headers, body: JSON.stringify({ session: id, text: 'Do not type into the retry screen' }) });
+	assert.equal(prompt.status, 409);
+	assert.equal((await resume('1a1a1a1a-1111-4222-8333-444455556666')).status, 409);
+	assert.equal(codexHub.session(id).terminal, launched.terminal);
+
+	const retries = await Promise.all([resume(launched.terminal), resume(launched.terminal)]);
+	assert.deepEqual(retries.map((res) => res.status).sort(), [200, 409]);
+	const retried = await retries.find((res) => res.ok).json();
+	assert.notEqual(retried.terminal, launched.terminal);
+	assert.equal(retried.session.id, id);
+	assert.equal(retried.session.resumeConflict, undefined);
+	await launchedArgs();
+	const terminals = await (await fetch(url.replace('/agents', '/term'), { headers })).json();
+	assert.deepEqual(terminals.sessions.map((term) => term.id), [retried.terminal]);
 });
 
 test('a resume that comes back under a new id replaces its placeholder', async () => {
@@ -198,7 +343,7 @@ test('without the plugin, says how to set it up instead of starting a session th
 	other.close();
 });
 
-test('starts Codex with its own flags; its first event replaces the placeholder', async () => {
+test('starts older Codex without --no-daemon; its first event replaces the placeholder', async () => {
 	const codex = createAgentServer({ token, root, hookSecret, codexCommand: fakeClaude, pluginInstalled: async () => true, agents: hub });
 	await new Promise((r) => codex.listen(0, '127.0.0.1', r));
 	const url = `http://127.0.0.1:${codex.address().port}`;

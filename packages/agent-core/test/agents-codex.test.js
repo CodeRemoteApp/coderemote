@@ -175,6 +175,52 @@ test('the rollout is followed from where it ended, across partly written lines',
 	assert.deepEqual(seen, ['new']);
 });
 
+test('a restored Codex session catches up on the final reply and follows prompts and settings without hooks', async (t) => {
+	const { RolloutTail } = await import('../src/codex-rollout.js');
+	const fs = await import('node:fs/promises');
+	const os = await import('node:os');
+	const path = await import('node:path');
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-sync-'));
+	t.after(() => fs.rm(dir, { recursive: true, force: true }));
+	const file = path.join(dir, 'rollout.jsonl');
+	const event = (type, fields) => ({ type: 'event_msg', payload: { type, ...fields } });
+	const reply = (text) => ({
+		type: 'response_item', timestamp: new Date(now).toISOString(),
+		payload: { role: 'assistant', type: 'message', content: [{ type: 'output_text', text }] },
+	});
+	const now = Date.now();
+	const jsonl = (...rows) => rows.map((row) => JSON.stringify(row)).join('\n') + '\n';
+	await fs.writeFile(file, jsonl(reply('Working on it.'), reply('The missed final reply.')));
+	let tail;
+	const h = hub({ rolloutTail: (...args) => (tail = new RolloutTail(...args)) });
+	t.after(() => tail?.stop());
+	const id = common.session_id;
+	h.restore([{
+		id, agent: 'codex', cwd: common.cwd, state: 'idle', startedAt: now - 5000, lastActivityAt: now + 1000,
+		transcriptPath: file, seq: 1, entries: [{ seq: 1, kind: 'assistant', time: now, text: 'Working on it.' }],
+	}]);
+	await h.ready(id);
+	assert.deepEqual(h.timeline(id).entries.map((entry) => entry.text), ['Working on it.', 'The missed final reply.']);
+
+	h.prompted(id, { id: 'phone-prompt', text: 'Please continue' });
+	const turnId = 'next-turn';
+	await fs.appendFile(file, jsonl(
+		event('thread_settings_applied', { thread_settings: { model: 'gpt-6.2-sol', reasoning_effort: 'high', active_permission_profile: { id: ':workspace' } } }),
+		event('item_completed', { turn_id: turnId, item: { type: 'UserMessage', content: [{ type: 'text', text: 'Please continue' }] } }),
+		reply('Finished on disk.'),
+		event('task_complete', { turn_id: turnId, last_agent_message: 'Finished on disk.' }),
+	));
+	await Promise.all([tail.poll(), tail.poll()]);
+	const session = h.session(id);
+	assert.deepEqual([session.model, session.reasoningEffort, session.permissionProfile], ['gpt-6.2-sol', 'high', ':workspace']);
+	await h.handle({ ...ev.prompt, transcript_path: file, turn_id: turnId, model: session.model, prompt: 'Please continue' }, { agent: 'codex' });
+	await h.handle({ ...ev.stop, transcript_path: file, turn_id: turnId, model: session.model, last_assistant_message: 'Finished on disk.' }, { agent: 'codex' });
+	const entries = h.timeline(id).entries;
+	assert.deepEqual(entries.slice(2).map((entry) => [entry.kind, entry.text, entry.promptId]), [
+		['prompt', 'Please continue', 'phone-prompt'], ['assistant', 'Finished on disk.', undefined], ['turn_end', undefined, undefined],
+	]);
+});
+
 test('a turn that failed ends from the rollout, with its error; Stop does not end it twice', async () => {
 	let turnEnd;
 	const h = hub({ rolloutTail: (file, onItem, onTurnEnd) => ((turnEnd = onTurnEnd), { poll: async () => {}, stop() {} }) });

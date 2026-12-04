@@ -112,6 +112,24 @@ class TerminalSession {
 		else if (this.exitCode === null) execFile('taskkill', ['/T', '/F', '/PID', String(this.pty.pid)], () => {});
 	}
 
+	/** Requests shutdown and waits for the terminal's exit before reopening its conversation. */
+	async closeForResume(timeout = 5000) {
+		if (this.exitCode !== null) return true;
+		let listener;
+		let timer;
+		const exited = new Promise((resolve) => {
+			listener = this.pty.onExit(() => resolve(true));
+			timer = setTimeout(() => resolve(false), timeout);
+		});
+		try {
+			this.kill();
+			return await exited;
+		} finally {
+			listener.dispose();
+			clearTimeout(timer);
+		}
+	}
+
 	/** Types into the session, as a client's keyboard would; nothing once it has exited. */
 	write(data) {
 		if (this.exitCode === null) this.pty.write(data);

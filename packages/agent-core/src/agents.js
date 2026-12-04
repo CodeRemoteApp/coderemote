@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import { HttpError } from './sandbox.js';
-import { RolloutTail, codexItem } from './codex-rollout.js';
+import { RolloutTail, codexItem, readRollout } from './codex-rollout.js';
 import { readTranscript, readTranscriptSince } from './transcript.js';
 import { attachedFiles } from './uploads.js';
 
@@ -159,6 +159,8 @@ class AgentSession {
 		// As the hooks, the transcript and the terminal's footer last showed them (null: unknown).
 		this.permissionMode = null;
 		this.model = null;
+		this.reasoningEffort = null;
+		this.permissionProfile = null;
 	}
 
 	toJSON() {
@@ -170,13 +172,19 @@ class AgentSession {
 			state: this.state,
 			terminal: this.terminal,
 			startedAt: this.startedAt,
+			turnStartedAt: this.turnStartedAt,
 			lastActivityAt: this.lastActivityAt,
 			pending: this.requests.size,
 			starting: this.starting,
 			error: this.error,
+			...(this.resumeConflict ? { resumeConflict: true } : {}),
+			...(this.ownsCodexTerminal && this.transcriptPath && this.state !== 'ended' ? { canReplaceCodexTerminal: true } : {}),
+			...(this.historyMissing ? { historyMissing: true } : {}),
 			capabilities: this.capabilities,
 			permissionMode: this.permissionMode,
 			model: this.model,
+			reasoningEffort: this.reasoningEffort,
+			permissionProfile: this.permissionProfile,
 		};
 	}
 }
@@ -212,7 +220,7 @@ export class AgentHub extends EventEmitter {
 		transcriptSince = readTranscriptSince,
 		startTimeout = START_TIMEOUT,
 		present = async () => false,
-		rolloutTail = (file, onItem, onTurnEnd) => new RolloutTail(file, onItem, onTurnEnd),
+		rolloutTail = (file, onItem, onTurnEnd, options) => new RolloutTail(file, onItem, onTurnEnd, options),
 		// Keeps an image from a transcript where clients can fetch it: (bytes, type) => { id, type }.
 		keepImage = null,
 		// Where files sent from clients are kept, and the media type of one by its name: prompts
@@ -265,9 +273,23 @@ export class AgentHub extends EventEmitter {
 	 * permission mode follows its footer.
 	 */
 	terminalOutput(terminal, buf) {
-		const s = [...this.#sessions.values()].find((x) => x.terminal === terminal && x.agent === 'claude' && x.state !== 'ended');
+		const s = [...this.#sessions.values()].find((x) => x.terminal === terminal && x.state !== 'ended');
 		if (!s) {
 			this.#footers.delete(terminal);
+			return;
+		}
+		if (s.agent === 'codex') {
+			if (!s.checkResumeConflict || !s.starting || s.resumeConflict) return;
+			const text = (this.#footers.get(terminal) ?? '') + buf.toString('utf8');
+			this.#footers.set(terminal, text.slice(-4096));
+			const rendered = plain(text).toLowerCase().replace(/\s+/g, '');
+			if ((rendered.includes('thisconversationisopeninanotherapp') && rendered.includes('pressrtocontinuehere')) ||
+				(rendered.includes('thread/resumefailed') && rendered.includes('alreadyhasanactivewriter'))) {
+				s.resumeConflict = true;
+				s.tail?.stop();
+				s.tail = null;
+				this.#emitSession(s);
+			}
 			return;
 		}
 		const text = (this.#footers.get(terminal) ?? '') + buf.toString('utf8');
@@ -324,10 +346,9 @@ export class AgentHub extends EventEmitter {
 
 	/**
 	 * A session the agent just started in `terminal` (`id`: the id it passed with --session-id,
-	 * or the one it resumes). It shows right away; if Claude Code reports nothing within the
-	 * start timeout, it ends with an error.
+	 * or the one it resumes). A resumed Claude session can wait at a terminal prompt while it opens.
 	 */
-	launched({ id, terminal, cwd, agent = 'claude', model = null }) {
+	launched({ id, terminal, cwd, agent = 'claude', model = null, history = null, resuming = false }) {
 		const now = this.#now();
 		let s = this.#sessions.get(id);
 		if (!s) {
@@ -336,16 +357,37 @@ export class AgentHub extends EventEmitter {
 		}
 		// The model it was started with, until the agent names the one answering.
 		if (model) s.model = model;
+		if (history?.title) {
+			s.title = history.title;
+			s.titled = true;
+		}
+		if (history) {
+			s.transcriptPath = history.file;
+			s.ready = s.ready.then(() => {
+				if (s.agent === 'claude') return this.#backfill(s, history.file, { replace: true });
+				if (!s.entries.length) return this.#backfill(s, history.file);
+				return this.#recoverCodex(s);
+			});
+		}
 		const adapter = ADAPTERS[agent] ?? ADAPTERS.claude;
 		// One that reports only on its first prompt waits for it, ready to be typed into.
-		const state = adapter.startsOnPrompt ? 'idle' : 'running';
-		Object.assign(s, { terminal, state, starting: true, error: null, endedAt: null, lastActivityAt: now });
+		const state = adapter.startsOnPrompt || resuming ? 'idle' : 'running';
+		Object.assign(s, { terminal, state, starting: true, error: null, historyMissing: false, endedAt: null, turnStartedAt: null, lastActivityAt: now });
+		s.resumeConflict = false;
+		s.ownsCodexTerminal = agent === 'codex';
+		s.checkResumeConflict = agent === 'codex' && resuming;
 		if (adapter.startsOnPrompt) {
+			if (history) s.ready.then(() => this.#watchCodex(s, history.file));
 			this.#emitSession(s);
 			return s.toJSON();
 		}
 		const timer = setTimeout(() => {
-			if (!s.starting || this.#sessions.get(id) !== s) return;
+			if (!s.starting || s.terminal !== terminal || this.#sessions.get(id) !== s) return;
+			if (resuming) {
+				s.error = 'Claude Code is taking longer to resume. Open the terminal to check for a prompt or error.';
+				this.#emitSession(s);
+				return;
+			}
 			s.starting = false;
 			// Usually the plugin isn't installed: the agent runs but never reports.
 			s.error = `${adapter.name} didn't report back. If it runs in the terminal, run \`coderemote setup ${agent}\` once on the computer${adapter.setupHint ?? ''}.`;
@@ -383,6 +425,17 @@ export class AgentHub extends EventEmitter {
 	timeline(id, after = 0, { limit = 0, before = 0 } = {}) {
 		const s = this.#sessions.get(id);
 		if (!s) throw new HttpError(404, 'no such session');
+		return this.#timelinePage(s, after, limit, before);
+	}
+
+	/** Reads a saved Claude conversation without starting or registering a live session. */
+	async savedClaudeTimeline({ id, cwd, file }, after, { limit, before }) {
+		const s = new AgentSession({ id, agent: 'claude', cwd, terminal: null, now: this.#now() });
+		if (!(await this.#backfill(s, file))) throw new HttpError(404, 'Claude Code no longer has the saved transcript for this conversation.');
+		return this.#timelinePage(s, after, limit, before);
+	}
+
+	#timelinePage(s, after, limit, before) {
 		let entries = s.entries.filter((e) => e.seq > after && (!before || e.seq < before));
 		if (limit > 0) entries = entries.slice(-limit);
 		const first = entries[0]?.seq ?? before;
@@ -419,6 +472,8 @@ export class AgentHub extends EventEmitter {
 				transcriptPath: s.transcriptPath ?? null,
 				permissionMode: s.permissionMode,
 				model: s.model,
+				reasoningEffort: s.reasoningEffort,
+				permissionProfile: s.permissionProfile,
 				seq: s.seq,
 				entries: s.agent === 'claude' && s.transcriptPath ? [] : s.entries.slice(-SAVED_ENTRIES),
 			}));
@@ -441,15 +496,27 @@ export class AgentHub extends EventEmitter {
 			s.cleared = r.cleared === true;
 			s.permissionMode = modeOf(r.permissionMode);
 			s.model = typeof r.model === 'string' ? r.model : null;
+			s.reasoningEffort = typeof r.reasoningEffort === 'string' ? r.reasoningEffort : null;
+			s.permissionProfile = typeof r.permissionProfile === 'string' ? r.permissionProfile : null;
 			s.seq = Number.isInteger(r.seq) ? r.seq : 0;
 			if (r.state === 'ended' || r.terminal) {
 				s.state = 'ended';
 				s.endedAt = r.state === 'ended' ? (r.endedAt ?? now) : now;
 			}
 			if (typeof r.transcriptPath === 'string') s.transcriptPath = r.transcriptPath;
-			if (s.agent === 'claude' && s.transcriptPath) s.ready = this.#backfill(s, s.transcriptPath);
-			else s.entries = Array.isArray(r.entries) ? r.entries.filter((e) => Number.isInteger(e?.seq) && e.seq <= s.seq) : [];
+			if (s.agent === 'claude' && s.transcriptPath) {
+				s.ready = this.#backfill(s, s.transcriptPath).then((available) => {
+					if (available) return;
+					s.historyMissing = true;
+					s.state = 'ended';
+					s.endedAt ??= now;
+					this.#emitSession(s);
+				});
+			} else {
+				s.entries = Array.isArray(r.entries) ? r.entries.filter((e) => Number.isInteger(e?.seq) && e.seq <= s.seq) : [];
+			}
 			this.#sessions.set(s.id, s);
+			if (s.agent === 'codex' && s.transcriptPath) s.ready = this.#recoverCodex(s);
 		}
 	}
 
@@ -493,36 +560,46 @@ export class AgentHub extends EventEmitter {
 		if (!s) {
 			s = new AgentSession({ id: event.session_id, agent, cwd: event.cwd ?? null, terminal, now });
 			this.#sessions.set(s.id, s);
-			// A brand-new session has no history; anything else started before the agent heard of it.
+		}
+		// The other writer's hooks can arrive while our resume is blocked at the lock screen.
+		if (s.resumeConflict && s.state !== 'ended' && terminal !== s.terminal) return {};
+		if (s.checkResumeConflict && s.starting && !terminal && event.hook_event_name === 'SessionEnd') return {};
+		if (!s.transcriptPath && typeof event.transcript_path === 'string') {
+			// A new session has no history. A resume may first report its path in this hook.
 			const fresh = event.hook_event_name === 'SessionStart' && event.source !== 'resume';
-			if (typeof event.transcript_path === 'string') {
-				s.transcriptPath = event.transcript_path;
-				if (fresh) s.transcriptOffset = 0;
-				else s.ready = this.#backfill(s, event.transcript_path);
-			}
+			s.transcriptPath = event.transcript_path;
+			if (fresh) s.transcriptOffset = 0;
+			else if (!s.entries.length) s.ready = this.#backfill(s, event.transcript_path);
 		}
 		await s.ready;
 		// What Claude Code shows between tool calls and its own title for the conversation reach
 		// only its transcript: read what it wrote since, before the tool call or the reply.
 		if (['PreToolUse', 'Stop', 'StopFailure'].includes(event.hook_event_name)) await this.#catchUp(s);
-		if (s.agent === 'codex' && !s.tail && typeof event.transcript_path === 'string') {
-			s.tail = this.#rolloutTail(event.transcript_path, (item) => this.#fromRollout(s, item), (error) => this.#rolloutTurnEnd(s, error));
-			s.tail.poll?.().catch(() => {});
-		}
 		if (replaced) {
 			// Prompts typed into the placeholder are confirmed under the real session.
 			s.prompts.push(...replaced.prompts);
 			s.model ??= replaced.model;
+			s.ownsCodexTerminal = replaced.ownsCodexTerminal;
 			this.emit('message', { type: 'session_removed', session: replaced.id, replacedBy: s.id });
 		}
 		if (terminal && !s.terminal) s.terminal = terminal;
+		if (s.starting) s.error = null;
 		s.starting = false;
+		s.resumeConflict = false;
 		s.lastActivityAt = now;
 		if (s.state === 'ended' && event.hook_event_name !== 'SessionEnd') {
 			// A resumed conversation comes back under the same id.
 			s.state = 'idle';
 			s.endedAt = null;
 			s.cleared = false;
+			if (s.historyMissing && typeof event.transcript_path === 'string') {
+				s.transcriptPath = event.transcript_path;
+				s.transcriptOffset = 0;
+				s.historyMissing = false;
+			}
+		}
+		if (s.agent === 'codex' && event.hook_event_name !== 'SessionEnd' && typeof event.transcript_path === 'string') {
+			this.#watchCodex(s, event.transcript_path);
 		}
 		s.permissionMode = modeOf(event.permission_mode) ?? s.permissionMode;
 		if (typeof event.model === 'string' && event.model) s.model = event.model;
@@ -536,24 +613,7 @@ export class AgentHub extends EventEmitter {
 				if (s.state === 'running' && s.turnStartedAt == null) s.state = 'idle';
 				break;
 			case 'UserPromptSubmit': {
-				const said = typeof event.prompt === 'string' ? event.prompt : '';
-				const { text, files } = this.#withFiles(said);
-				if (!s.titled && text.trim() && !isNotice(text)) {
-					s.title = titleOf(text);
-					s.titled = true;
-				}
-				this.#startTurn(s, now);
-				const typed = comparable(said);
-				const i = s.prompts.findIndex((p) => p.text === typed || (p.text && typed.startsWith(p.text)));
-				const [prompt] = i >= 0 ? s.prompts.splice(i, 1) : [];
-				// Images a client attached, which Claude Code names `[Image #N]` in the text.
-				this.#entry(s, {
-					kind: 'prompt',
-					text,
-					...(prompt?.images?.length ? { images: prompt.images } : {}),
-					...(files.length ? { files } : {}),
-				});
-				if (prompt) this.emit('message', { type: 'prompt_confirmed', session: s.id, prompt: prompt.id });
+				this.#recordPrompt(s, typeof event.prompt === 'string' ? event.prompt : '', now, event.turn_id);
 				break;
 			}
 			case 'PreToolUse':
@@ -606,8 +666,8 @@ export class AgentHub extends EventEmitter {
 			case 'StopFailure': {
 				// MessageDisplay may not have run (older Claude Code); the final text is here too.
 				const last = typeof event.last_assistant_message === 'string' ? event.last_assistant_message.trim() : '';
-				const turnEntries = s.entries.filter((e) => e.time >= (s.turnStartedAt ?? 0));
-				if (last && !turnEntries.some((e) => e.kind === 'assistant' && e.text.trim() === last)) {
+				if (s.agent === 'codex') this.#recordCodexReply(s, last);
+				else if (last && !s.entries.some((e) => e.time >= (s.turnStartedAt ?? 0) && e.kind === 'assistant' && e.text.trim() === last)) {
 					this.#entry(s, { kind: 'assistant', text: last });
 				}
 				// Codex's rollout may have ended the turn already (see #rolloutTurnEnd).
@@ -778,12 +838,76 @@ export class AgentHub extends EventEmitter {
 		pending.resolve(output);
 	}
 
-	async #backfill(s, file) {
+	#recordPrompt(s, said, now, turnId, fromRollout = false) {
+		const { text, files } = this.#withFiles(said);
+		const typed = comparable(text);
+		const previous = s.lastPrompt;
+		if (s.agent === 'codex' && previous && previous.fromRollout !== fromRollout && previous.text === typed &&
+			(turnId && previous.turnId ? turnId === previous.turnId : now - previous.now < 5000)) return;
+		if (s.agent === 'codex') s.lastPrompt = { text: typed, now, turnId, fromRollout };
+		if (!s.titled && text.trim() && !isNotice(text)) {
+			s.title = titleOf(text);
+			s.titled = true;
+		}
+		this.#startTurn(s, now);
+		const i = s.prompts.findIndex((p) => p.text === typed || (p.text && typed.startsWith(p.text)));
+		const [prompt] = i >= 0 ? s.prompts.splice(i, 1) : [];
+		this.#entry(s, {
+			kind: 'prompt', text,
+			...(prompt ? { promptId: prompt.id } : {}),
+			...(prompt?.images?.length ? { images: prompt.images } : {}),
+			...(files.length ? { files } : {}),
+		});
+		if (prompt) this.emit('message', { type: 'prompt_confirmed', session: s.id, prompt: prompt.id });
+	}
+
+	#applyCodexSettings(s, settings) {
+		if (!settings || !Object.entries(settings).some(([key, value]) => s[key] !== value)) return;
+		Object.assign(s, settings);
+		this.#emitSession(s);
+	}
+
+	#watchCodex(s, file) {
+		if (s.tail || s.resumeConflict || s.state === 'ended' || this.#sessions.get(s.id) !== s) return;
+		const offset = file === s.transcriptPath ? (s.transcriptOffset ?? null) : null;
+		s.transcriptPath = file;
+		s.tail = this.#rolloutTail(file, (item) => this.#fromRollout(s, item),
+			(error, last, turnId) => this.#rolloutTurnEnd(s, error, last, turnId), {
+				offset,
+				onMessage: (message) => {
+					if (message.kind === 'assistant') this.#recordCodexReply(s, message.text);
+					else {
+						s.starting = false;
+						s.lastActivityAt = this.#now();
+						this.#recordPrompt(s, message.text, s.lastActivityAt, message.turnId, true);
+						this.#emitSession(s);
+					}
+				},
+				onSettings: (settings) => this.#applyCodexSettings(s, settings),
+			});
+		s.tail.poll?.().catch(() => {});
+	}
+
+	async #recoverCodex(s) {
+		const entries = await readRollout(s.transcriptPath, MAX_ENTRIES);
+		this.#applyCodexSettings(s, entries.settings);
+		const last = s.entries.findLast((e) => (e.kind === 'assistant' || e.kind === 'prompt') && typeof e.text === 'string');
+		const match = last ? entries.findLastIndex((e) => e.kind === last.kind && e.text.trim() === last.text.trim() && Math.abs(e.time - last.time) < ENDED_TTL) : -1;
+		const missing = match >= 0 ? entries.slice(match + 1) : entries.filter((e) => e.time > s.lastActivityAt);
+		for (const entry of missing) this.#entry(s, entry);
+		s.transcriptOffset = entries.end;
+		this.#watchCodex(s, s.transcriptPath);
+	}
+
+	async #backfill(s, file, { replace = false } = {}) {
 		let entries = [];
 		try {
-			entries = await this.#transcript(file, MAX_ENTRIES);
+			entries = await (s.agent === 'codex' ? readRollout(file, MAX_ENTRIES) : this.#transcript(file, MAX_ENTRIES));
 		} catch {}
+		if (!Number.isInteger(entries.end) && !entries.length) return false;
+		if (s.agent === 'codex') this.#applyCodexSettings(s, entries.settings);
 		const tools = new Map();
+		const restored = [];
 		for (const e of entries) {
 			if (e.kind === 'tool') {
 				tools.set(e.toolUseId, e.name);
@@ -814,10 +938,11 @@ export class AgentHub extends EventEmitter {
 					if (!e.images.length) delete e.images;
 				}
 			}
-			s.entries.push({ seq: ++s.seq, ...e });
+			restored.push({ seq: ++s.seq, ...e });
 		}
-		if (s.agent === 'claude' && Number.isInteger(entries.end)) s.transcriptOffset = entries.end;
-		if (s.entries.length > MAX_ENTRIES) s.entries.splice(0, s.entries.length - MAX_ENTRIES);
+		if (Number.isInteger(entries.end)) s.transcriptOffset = entries.end;
+		s.entries = (replace ? restored : s.entries.concat(restored)).slice(-MAX_ENTRIES);
+		return true;
 	}
 
 	/**
@@ -870,7 +995,9 @@ export class AgentHub extends EventEmitter {
 	 * lost connection), so a failed turn ends here, with its error. One that ended normally is
 	 * left to Stop, which carries the last reply, unless Stop never comes (its hook failed).
 	 */
-	#rolloutTurnEnd(s, error) {
+	#rolloutTurnEnd(s, error, last, turnId) {
+		if (turnId && s.lastPrompt?.turnId && turnId !== s.lastPrompt.turnId) return;
+		if (last) this.#recordCodexReply(s, last);
 		if (s.turnStartedAt == null) return;
 		const started = s.turnStartedAt;
 		const end = () => {
@@ -883,14 +1010,20 @@ export class AgentHub extends EventEmitter {
 		else setTimeout(end, STOP_GRACE).unref?.();
 	}
 
+	#recordCodexReply(s, text) {
+		const lastPrompt = s.entries.findLastIndex((e) => e.kind === 'prompt');
+		if (!text || s.entries.slice(lastPrompt + 1).some((e) => e.kind === 'assistant' && e.text.trim() === text)) return;
+		this.#entry(s, { kind: 'assistant', text });
+		s.lastActivityAt = this.#now();
+		this.#emitSession(s);
+	}
+
 	#fromRollout(s, item) {
 		const fields = codexItem(item);
 		if (!fields) return;
-		const recent = s.entries.slice(-8);
 		if (fields.kind === 'assistant') {
-			// Stop reports the last reply too, whichever arrives first.
-			if (recent.some((e) => e.kind === 'assistant' && e.text.trim() === fields.text)) return;
-			this.#entry(s, fields);
+			this.#recordCodexReply(s, fields.text);
+			return;
 		} else {
 			if (s.entries.some((e) => e.kind === 'tool_result' && e.toolUseId === fields.toolUseId)) return;
 			const call = [...s.entries].reverse().find((e) => e.kind === 'tool' && e.toolUseId === fields.toolUseId);

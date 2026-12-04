@@ -73,11 +73,8 @@ function parse(text) {
 	return entries;
 }
 
-/**
- * The last `limit` timeline entries of a transcript; [] when it can't be read. `end` on the array
- * is the byte offset read up to, for `readTranscriptSince`.
- */
-export async function readTranscript(file, limit = 500) {
+/** A bounded tail of whole records and the byte offset read up to, or null if unreadable. */
+export async function readTranscriptTail(file, maxBytes = TAIL_BYTES) {
 	let text;
 	let end = 0;
 	try {
@@ -85,7 +82,7 @@ export async function readTranscript(file, limit = 500) {
 		try {
 			const { size } = await handle.stat();
 			end = size;
-			const start = Math.max(0, size - TAIL_BYTES);
+			const start = Math.max(0, size - maxBytes);
 			const buf = Buffer.alloc(size - start);
 			await handle.read(buf, 0, buf.length, start);
 			text = buf.toString('utf8');
@@ -95,17 +92,24 @@ export async function readTranscript(file, limit = 500) {
 			await handle.close();
 		}
 	} catch {
-		return [];
+		return null;
 	}
+	return { text, end };
+}
+
+/** The last `limit` timeline entries, with the next byte offset in `end`. */
+export async function readTranscript(file, limit = 500) {
+	const tail = await readTranscriptTail(file);
+	if (!tail) return [];
 	// A title only matters as the latest one, which may lie before the entries kept.
-	const all = parse(text);
+	const all = parse(tail.text);
 	// So does the model, which answers the next turn too.
 	const title = all.findLast((e) => e.kind === 'title');
 	const model = all.findLast((e) => e.kind === 'model');
 	const entries = all.filter((e) => e.kind !== 'title' && e.kind !== 'model').slice(-limit);
 	if (model) entries.unshift(model);
 	if (title) entries.unshift(title);
-	entries.end = end;
+	entries.end = tail.end;
 	return entries;
 }
 

@@ -48,8 +48,8 @@ function hook(event, { query = {}, headers = { [HOOK_SECRET_HEADER]: hookSecret 
 const ev = (session_id, hook_event_name, fields = {}) => ({ session_id, cwd: root, transcript_path: '/nope', hook_event_name, ...fields });
 
 /** Collects the agents socket's frames. */
-async function watch() {
-	const ws = new WebSocket(new URL(AGENTS_WS_PATH, baseUrl.replace(/^http/, 'ws')), { headers: bearer });
+async function watch(origin = baseUrl) {
+	const ws = new WebSocket(new URL(AGENTS_WS_PATH, origin.replace(/^http/, 'ws')), { headers: bearer });
 	const frames = [];
 	const waiters = [];
 	ws.on('message', (data) => {
@@ -160,6 +160,34 @@ test('presence frames say what a client shows', async () => {
 	ws.close();
 	await new Promise((r) => setTimeout(r, 50));
 	assert.equal(server.clientShows({ session: 's1' }), false, 'a closed socket shows nothing');
+});
+
+test('Codex approval stays on the phone when it opens during the computer activity check', { timeout: 5000 }, async (t) => {
+	const probeStarted = Promise.withResolvers();
+	const computerActive = Promise.withResolvers();
+	const local = createAgentServer({
+		token, root, hookSecret,
+		pushOptions: { userActive: () => { probeStarted.resolve(); return computerActive.promise; } },
+	});
+	await new Promise((resolve) => local.listen(0, '127.0.0.1', resolve));
+	const origin = `http://127.0.0.1:${local.address().port}`;
+	const { ws, next } = await watch(origin);
+	const abort = new AbortController();
+	t.after(() => { abort.abort(); computerActive.resolve(true); ws.terminate(); local.close(); });
+	const held = fetch(`${origin}/api/agents/hook?agent=codex`, {
+		method: 'POST', headers: { [HOOK_SECRET_HEADER]: hookSecret }, signal: abort.signal,
+		body: JSON.stringify(ev('approval', 'PermissionRequest', { tool_name: 'Bash', tool_input: { command: 'pwd' } })),
+	}).catch(() => null);
+	await probeStarted.promise;
+	ws.send(JSON.stringify({ type: 'presence', foreground: true, session: 'approval' }));
+	for (let i = 0; i < 100 && !local.clientInForeground(); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(local.clientInForeground(), true);
+	computerActive.resolve(true);
+	const { request } = await next((frame) => frame.type === 'request' && frame.request.session === 'approval');
+	assert.equal((await fetch(`${origin}/api/agents/answer`, {
+		method: 'POST', headers: bearer, body: JSON.stringify({ request: request.id, behavior: 'deny' }),
+	})).status, 200);
+	assert.equal((await held).status, 200);
 });
 
 test('terminals tell coding agents where they run, and link sessions to them', async () => {

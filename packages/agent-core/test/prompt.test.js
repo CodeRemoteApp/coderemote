@@ -7,7 +7,7 @@ import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { HOOK_SECRET_HEADER } from '@vsremote/protocol';
 import { AgentHub, createAgentServer } from '../src/index.js';
-import { isWindows } from '../src/platform.js';
+import { isWindows, shellQuote } from '../src/platform.js';
 import { UploadStore, safeName } from '../src/uploads.js';
 
 const token = 'test-token';
@@ -32,14 +32,14 @@ before(async () => {
 	if (isWindows) {
 		// A batch file, like npm's claude.cmd, in front of a script doing the same.
 		const script = path.join(tmp, 'fake-claude.mjs');
-		await fs.writeFile(script, `import fs from 'node:fs';\nprocess.stdin.setRawMode(true);\nprocess.stdin.pipe(fs.createWriteStream(${JSON.stringify(tmp)} + '/typed-' + process.pid));\n`);
+		await fs.writeFile(script, `import fs from 'node:fs';\nif (process.argv.includes('--help')) process.exit(0);\nprocess.stdin.setRawMode(true);\nprocess.stdin.pipe(fs.createWriteStream(${JSON.stringify(tmp)} + '/typed-' + process.pid));\n`);
 		fake += '.cmd';
 		await fs.writeFile(fake, `@"${process.execPath}" "${script}" %*\r\n`);
 	} else {
-		await fs.writeFile(fake, `#!/bin/sh\nstty raw -echo\nexec cat > "${tmp}/typed-$$"\n`, { mode: 0o755 });
+		await fs.writeFile(fake, `#!/bin/sh\n[ "$1" = --help ] && exit 0\nstty raw -echo\nexec cat > "${tmp}/typed-$$"\n`, { mode: 0o755 });
 	}
 	hub = new AgentHub({ transcript: async () => [] });
-	server = createAgentServer({ token, root, hookSecret, uploadsDir: uploads, claudeCommand: fake, home: path.join(tmp, 'home'), pluginInstalled: async () => true, agents: hub });
+	server = createAgentServer({ token, root, hookSecret, uploadsDir: uploads, claudeCommand: fake, codexCommand: fake, home: path.join(tmp, 'home'), pluginInstalled: async () => true, agents: hub });
 	await new Promise((r) => server.listen(0, '127.0.0.1', r));
 	baseUrl = `http://127.0.0.1:${server.address().port}`;
 });
@@ -66,18 +66,18 @@ async function post(route, body, headers = {}) {
 	return { status: res.status, body: await res.json() };
 }
 
-const hook = (event, terminal) =>
-	fetch(`${baseUrl}/api/agents/hook${terminal ? `?terminal=${terminal}` : ''}`, {
+const hook = (event, terminal, agent = 'claude') =>
+	fetch(`${baseUrl}/api/agents/hook?${new URLSearchParams({ agent, ...(terminal ? { terminal } : {}) })}`, {
 		method: 'POST',
 		headers: { [HOOK_SECRET_HEADER]: hookSecret },
 		body: JSON.stringify({ cwd: root, transcript_path: '/x', ...event }),
 	});
 
 /** Starts a stand-in session; returns its id and a reader of what was typed into it. */
-async function session() {
+async function session(agent = 'claude') {
 	const before = new Set(await fs.readdir(tmp));
-	const { body } = await post('/api/agents/sessions', {});
-	await hook({ session_id: body.session.id, hook_event_name: 'SessionStart', source: 'startup' }, body.terminal);
+	const { body } = await post('/api/agents/sessions', { agent });
+	await hook({ session_id: body.session.id, hook_event_name: 'SessionStart', source: 'startup' }, body.terminal, agent);
 	let file;
 	for (let i = 0; i < 100 && !file; i++) {
 		file = (await fs.readdir(tmp)).find((f) => f.startsWith('typed-') && !before.has(f));
@@ -146,6 +146,29 @@ test('other files show with the prompt as attachments, not as the paths Claude C
 	assert.equal(prompt.text, 'Why does it jump?');
 	assert.deepEqual(prompt.files, [{ id: up.body.id, name: 'Screen Recording.mp4', type: 'video/mp4' }]);
 	assert.equal(hub.session(s.id).title, 'Why does it jump?');
+});
+
+test('Codex receives each image as a separate paste and a video as a path in the same prompt', async () => {
+	const s = await session('codex');
+	const upload = async (name, type) => (await post('/api/agents/uploads', new Uint8Array([1, 2, 3]), {
+		'x-filename': name, 'content-type': type,
+	})).body.id;
+	const photo = await upload('Before screenshot.png', 'image/png');
+	const second = await upload('After screenshot.jpg', 'image/jpeg');
+	const video = await upload('Screen Recording.mp4', 'video/mp4');
+	const [png, jpg, movie] = await Promise.all([photo, second, video].map((id) => server.agentsUploadPath(id)));
+	const messages = [];
+	hub.on('message', (event) => messages.push(event));
+	const { status, body } = await post('/api/agents/prompt', { session: s.id, text: 'Compare these', attachments: [photo, video, second] });
+	assert.equal(status, 200);
+	const quote = (file) => isWindows ? `"${file}"` : shellQuote(file);
+	const want = [ `Compare these\n${movie}\n`, `${quote(png)}\n`, `${quote(jpg)}\n` ].map((part) => `\x1b[200~${part}\x1b[201~`).join('') + '\r';
+	assert.equal(await s.typed(want.length), want);
+	await hook({ session_id: s.id, hook_event_name: 'UserPromptSubmit', prompt: `Compare these\n${movie}\n[Image #1] [Image #2]` }, s.terminal, 'codex');
+	assert.ok(messages.some((entry) => entry.type === 'prompt_confirmed' && entry.prompt === body.prompt));
+	const prompt = hub.timeline(s.id).entries.findLast((entry) => entry.kind === 'prompt');
+	assert.deepEqual(prompt.images, [{ id: photo, type: 'image/png' }, { id: second, type: 'image/jpeg' }]);
+	assert.deepEqual(prompt.files, [{ id: video, name: 'Screen Recording.mp4', type: 'video/mp4' }]);
 });
 
 test('prompts only reach sessions running in a terminal here, and not while a dialog is up', async () => {

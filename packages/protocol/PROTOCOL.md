@@ -601,13 +601,14 @@ transcript (with new `seq` numbers above the old ones), so clients reload it.
 | Route | Request | Response |
 | --- | --- | --- |
 | `GET /api/agents/sessions` | | `{ sessions: [session] }`, most recent activity first |
-| `GET /api/agents/timeline?session=&after=&limit=&before=` | | `{ entries: [entry], next, more, requests: [request] }`; `after` skips entries up to that `seq`, `limit` keeps the newest that many, `before` only those older than that `seq` (the page before one already held), and `more` is true while older entries are left. An agent that predates these returns every entry and no `more` |
+| `GET /api/agents/timeline?session=&after=&limit=&before=` | | `{ entries: [entry], next, more, requests: [request] }`; `after` skips entries up to that `seq`, `limit` keeps the newest that many, `before` only those older than that `seq` (the page before one already held), and `more` is true while older entries are left. Optional `savedClaudeDirectory` reads the saved Claude transcript in that directory within the share without launching a session. An agent that predates pagination returns every entry and no `more` |
 | `POST /api/agents/answer` | see below | `{}`; 404 for an unknown request, 409 once it is resolved |
 | `GET /api/agents/setup` | | `{ claude, plugin, codex, codexPlugin, codexModels }`: whether Claude Code, Codex and their Code Remote plugins are installed, and the models Codex offers, see [Starting sessions](#starting-sessions) |
-| `POST /api/agents/sessions` | `{ agent?, cwd?, model?, permissionMode?, resume?, cols?, rows? }` | `{ terminal, session }`; starts Claude Code, see [Starting sessions](#starting-sessions) |
+| `POST /api/agents/sessions` | `{ agent?, cwd?, model?, permissionMode?, resume?, replaceTerminal?, cols?, rows? }` | `{ terminal, session }`; see [Starting sessions](#starting-sessions) |
 | `POST /api/agents/prompt` | `{ session, text, attachments? }` | `{ prompt }`; see [Prompts and keys](#prompts-and-keys) |
 | `GET /api/agents/commands?session=` | | `{ commands: [command] }`; 404 for an unknown session, see [Commands](#commands) |
 | `GET /api/agents/history?session=` | | `{ sessions: [earlier] }`; 404 for an unknown session, see [History](#history) |
+| `GET /api/agents/recent` | | `{ sessions: [recent] }`; see [History](#history) |
 | `POST /api/agents/keys` | `{ session, action, command?, args? }` | `{}` |
 | `POST /api/agents/stop` | `{ session }` | `{}`; see [Stopping and forgetting](#stopping-and-forgetting) |
 | `POST /api/agents/forget` | `{ session }` | `{}`; see [Stopping and forgetting](#stopping-and-forgetting) |
@@ -615,7 +616,13 @@ transcript (with new `seq` numbers above the old ones), so clients reload it.
 | `GET /api/agents/uploads?id=` | | the upload's bytes, with its media type; 404 once it is gone, see [Uploads](#uploads) |
 
 A session is `{ id, agent, cwd, title, state, terminal, startedAt, lastActivityAt, pending,
-starting, error, capabilities, permissionMode, model }`.
+starting, error, capabilities, permissionMode, model, reasoningEffort, permissionProfile, historyMissing?, turnStartedAt? }`.
+`reasoningEffort` and `permissionProfile` are optional settings reported by Codex's thread.
+`historyMissing` is true when a restored Claude session's transcript could not be read.
+`turnStartedAt` is the start of the current turn, or null while no turn is running.
+`resumeConflict` is true when a Codex resume found another writer. `canReplaceCodexTerminal`
+is true while the session is in a dedicated Codex terminal started by this agent. These fields
+are optional.
 `agent` is `"claude"` or `"codex"`. `capabilities` is `{ approvals, alwaysAllow, keys }`: `approvals`
 `"parallel"` (Claude Code: its own prompt stays open alongside, whichever side answers first wins)
 or `"presence"` (Codex: its own prompt shows only once the agent declines, so the agent holds a
@@ -658,16 +665,18 @@ the classic renderer (`CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN=1`): fullscreen rend
 start while no client is attached to the terminal.
 `cwd` is a folder inside the shared folder (default: the shared folder itself), `model` a model
 name or alias, `permissionMode` one of `manual`, `acceptEdits`, `plan` or `auto`, and `resume`
-the id of an `ended` session to continue (409 for one that is still open). A new session gets its
-id from the agent (`--session-id`), so `session` is already the one later events report; it
-starts with `starting: true` and ends with an `error` if Claude Code reports nothing within 15
-seconds (usually because the plugin isn't installed: `coderemote setup claude`). A resumed conversation that comes back under another id replaces it: the socket sends
+the id of a conversation to continue (409 for one that is still open). A new session gets its
+id from the agent (`--session-id`), so `session` is already the one later events report.
+Claude sessions have `starting: true` until Claude reports back. After 15 seconds without a hook,
+a new session ends with an `error`, while a resume keeps its terminal open so the client can
+inspect any startup prompt or error. A resumed conversation that comes back under another id replaces it: the socket sends
 `{ "type": "session_removed", "session": id }` for the old one. Sessions started here may read
 the uploads folder (see [Uploads](#uploads)) without asking. 400 with `code: "ENOCLAUDE"` when
 `claude` isn't installed, and with `code: "ENOPLUGIN"` when Claude Code lacks the Code Remote
 plugin (`coderemote setup claude`), without which the session would never show up.
 
-For Codex, `model` is passed with `-m` and `resume` as `codex resume <id>`; `permissionMode` is
+For Codex, Code Remote uses `--no-daemon` when the installed CLI supports it, so the terminal owns
+its Codex process. `model` is passed with `-m` and `resume` as `codex resume <id>`; `permissionMode` is
 ignored, and `approvalPolicy` (`on-request`, the default, or `never`) is passed with `-a`: without
 it recent Codex rejects every escalation instead of asking, so no request would reach anyone; and the uploads folder isn't added (Codex's
 `--add-dir` would make it writable; its sandbox reads it anyway). Codex picks its own session id,
@@ -675,6 +684,10 @@ and reports a session only once it gets its first prompt: its placeholder stays 
 `starting`), with no start timeout, ready to be typed into, and is replaced by the session that
 prompt creates (`session_removed` with `replacedBy`; prompts sent to the placeholder are confirmed
 under the new id).
+To retry a blocked resume or move a conversation to a fresh terminal, pass `replaceTerminal`
+with the current dedicated Codex terminal's ID and `resume` with the conversation ID. The agent
+verifies the terminal belongs to that conversation, waits for it to exit, and then resumes.
+A different terminal or a session outside Code Remote cannot be stopped by this request.
 `code: "ENOAGENT"` when `codex` isn't installed, `ENOPLUGIN` without `coderemote setup codex`
 (whose hooks must also be trusted once with `/hooks` in Codex).
 `GET /api/agents/setup` tells the same ahead of time (`claude plugin list`, checked at most every
@@ -688,12 +701,13 @@ takes. It is empty when Codex isn't installed or hasn't fetched the list yet; ol
 A session that runs in one of the agent's terminals (`terminal` set, not `ended`) can be typed
 into. Others answer 409: a session started outside Code Remote can be followed but not prompted.
 
-`POST /api/agents/prompt` pastes `text` into the session as one block (bracketed paste, so line
-breaks stay in the message) and presses Enter. `attachments` are upload ids; their paths are
-added on lines of their own, and Claude Code shows images among them as images. Control
+`POST /api/agents/prompt` pastes `text` into the session (bracketed paste preserves line breaks)
+and presses Enter. `attachments` are upload ids. Claude Code receives their paths on their own
+lines. Codex receives each image path in its own paste so it attaches the image. Other files,
+including videos, remain paths in the prompt. Control
 characters other than newlines and tabs are dropped. While the session waits on a request (its
 dialog would take the keystrokes) it answers 409. The response's `prompt` id comes back on the
-socket as `{ "type": "prompt_confirmed", "session": id, "prompt": id }` once Claude Code reports
+socket as `{ "type": "prompt_confirmed", "session": id, "prompt": id }` once the coding agent reports
 the prompt (`UserPromptSubmit`); a prompt that is never confirmed didn't reach it, for example
 because the terminal had a menu open.
 
@@ -745,6 +759,14 @@ prompt); `updatedAt` is in milliseconds; `branch` is the git branch it was on, o
 the bytes of its transcript. They are read from the agent's own files (Claude Code's
 `~/.claude/projects`, Codex's `~/.codex/sessions`); conversations with no prompt are left out.
 Older agents answer 404.
+
+`GET /api/agents/recent` lists up to five Claude Code and five Codex conversations by newest
+activity in the shared folder or its subfolders. It does not require an existing session.
+Codex entries come from interactive sessions. Background reviews and subagents are skipped.
+Each entry has the history fields above plus `agent` (`claude` or `codex`) and the absolute
+`cwd` to pass to the launch route with `resume: id`. Sessions known to be open are excluded
+and remain available in the live session list. The timeline can read a resumed conversation's
+stored messages before the agent's first hook. Older agents answer 404.
 
 ### Stopping and forgetting
 

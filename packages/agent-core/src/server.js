@@ -26,7 +26,7 @@ import { WebSocketServer } from 'ws';
 import { AgentHub, PERMISSION_MODES } from './agents.js';
 import { listCommands } from './commands.js';
 import { BuildRunner, listSchemes } from './builds.js';
-import { listHistory } from './history.js';
+import { isResumeId, listHistory, listRecentConversations, resumeTranscript } from './history.js';
 import { InstallLinks } from './install-links.js';
 import * as Git from './git.js';
 import { DeviceSessions } from './devices.js';
@@ -41,7 +41,7 @@ import { lanAddresses as defaultLanAddresses } from './lan.js';
 import { isListening, killListener, listPorts } from './ports.js';
 import { PushSender, userActiveHere } from './push.js';
 import { detail, InspectingProxy } from './inspector.js';
-import { capture, commandExists, interactiveShell, isWindows } from './platform.js';
+import { capture, commandExists, interactiveShell, isWindows, shellQuote } from './platform.js';
 import { HttpError, Sandbox } from './sandbox.js';
 import { search } from './search.js';
 import { SessionManager } from './sessions.js';
@@ -228,6 +228,7 @@ export function createAgentServer({
 	codexCommand = 'codex',
 	codexHome = process.env.CODEX_HOME || path.join(os.homedir(), '.codex'),
 	home = os.homedir(),
+	claudeHome = process.env.CLAUDE_CONFIG_DIR || path.join(home, '.claude'),
 	xcodebuild = 'xcodebuild',
 	builds = new BuildRunner({ xcodebuild }),
 	pluginInstalled = null,
@@ -250,6 +251,7 @@ export function createAgentServer({
 }) {
 	const handoff = new TunnelHandoff({ token, mint: tunnelToken });
 	const sandbox = new Sandbox(root);
+	const replacingCodex = new Set();
 	const sessions = new SessionManager({
 		onExit: (id) => agents.terminalExited(id),
 		onOutput: (id, buf) => agents.terminalOutput(id, buf),
@@ -296,7 +298,11 @@ export function createAgentServer({
 	// Agents whose approvals block the terminal (Codex) ask there while someone uses the computer,
 	// unless a client shows this machine: then the person is on the phone and answers there.
 	if (!agents.presenceSet) {
-		agents.present = async () => !clientInForeground() && (await (pushOptions.userActive ?? userActiveHere)());
+		agents.present = async () => {
+			if (clientInForeground()) return false;
+			const computerActive = await (pushOptions.userActive ?? userActiveHere)();
+			return computerActive && !clientInForeground();
+		};
 	}
 
 	const deviceSessions = devices ? new DeviceSessions(devices, deviceOptions) : null;
@@ -388,6 +394,12 @@ export function createAgentServer({
 		if (!session) throw new HttpError(404, 'no such session');
 		const term = session.terminal && session.state !== 'ended' ? sessions.get(session.terminal) : null;
 		if (!term) throw new HttpError(409, 'this session runs outside Code Remote; it can be followed but not typed into');
+		if (!whileWaiting && (session.resumeConflict || replacingCodex.has(id))) {
+			throw new HttpError(409, 'Codex is read-only until this conversation opens here');
+		}
+		if (!whileWaiting && session.agent === 'claude' && session.starting) {
+			throw new HttpError(409, 'Claude Code is still opening. Check the terminal if it needs your input.');
+		}
 		if (!whileWaiting && session.state === 'waiting') throw new HttpError(409, 'answer the pending request first');
 		return { session, term };
 	}
@@ -409,9 +421,9 @@ export function createAgentServer({
 		throw new HttpError(409, `${MODE_NAMES[mode]} isn't available in this session`);
 	}
 
-	/** Pastes `text` as one block, then presses Enter once the TUI has taken the paste in. */
-	async function typeInto(term, text) {
-		term.write(`${PASTE_START}${text}${PASTE_END}`);
+	/** Pastes each block, then presses Enter once the TUI has taken them in. */
+	async function typeInto(term, ...blocks) {
+		for (const text of blocks) term.write(`${PASTE_START}${text}${PASTE_END}`);
 		await new Promise((r) => setTimeout(r, 300));
 		term.write('\r');
 	}
@@ -457,7 +469,8 @@ export function createAgentServer({
 			// Codex's sandbox reads anywhere already; --add-dir would make the uploads writable.
 			// Without -a, recent Codex rejects every escalation outright ("granular" policy), so a
 			// session started here asks, and its requests reach the phone or the terminal.
-			args: ({ resume, model, approvalPolicy }) => [
+			args: ({ resume, model, approvalPolicy, noDaemon }) => [
+				...(noDaemon ? ['--no-daemon'] : []),
 				...(resume ? ['resume', resume] : []),
 				...(model ? ['-m', model] : []),
 				...(approvalPolicy ? ['-a', approvalPolicy] : []),
@@ -475,6 +488,16 @@ export function createAgentServer({
 	/** Whether that agent's command runs here, looked up the way the session will start it. */
 	function installed(agent) {
 		return commandExists(launchers[agent].command);
+	}
+
+	// A terminal we manage should own its Codex process instead of attaching to a daemon that
+	// may have been started with different credentials or outside this terminal's environment.
+	let codexNoDaemon;
+	function supportsCodexNoDaemon() {
+		return codexNoDaemon ??= capture([codexCommand, '--help'], { timeout: 4000 }).then((help) => {
+			if (help == null) codexNoDaemon = undefined;
+			return /^[ \t]*--no-daemon(?:\s|$)/m.test(help ?? '');
+		});
 	}
 
 	// Whether each agent has the plugin; asking takes a second or two, so the answer is kept a
@@ -498,7 +521,13 @@ export function createAgentServer({
 			return models
 				.filter((m) => m.visibility === 'list' && typeof m.slug === 'string')
 				.sort((a, b) => (a.priority ?? 0) - (b.priority ?? 0))
-				.map((m) => ({ id: m.slug, name: m.display_name || m.slug, description: m.description ?? '' }));
+				.map((m) => ({
+					id: m.slug, name: m.display_name || m.slug, description: m.description ?? '',
+					...(Array.isArray(m.supported_reasoning_levels) ? {
+						reasoningEfforts: m.supported_reasoning_levels.map((option) => option?.effort)
+							.filter((effort) => typeof effort === 'string' && /^[a-z][a-z0-9_-]*$/.test(effort)),
+					} : {}),
+				}));
 		} catch {
 			return [];
 		}
@@ -1084,10 +1113,21 @@ export function createAgentServer({
 		[Routes.agentsSessions]: async () => ({ sessions: agents.sessions() }),
 
 		[Routes.agentsTimeline]: async (url) => {
-			// A session brought back after a restart reads its history first.
-			await agents.ready(url.searchParams.get('session'));
+			const id = url.searchParams.get('session');
 			const int = (name) => Math.max(0, parseInt(url.searchParams.get(name), 10) || 0);
-			return agents.timeline(url.searchParams.get('session'), int('after'), { limit: int('limit'), before: int('before') });
+			const after = int('after');
+			const page = { limit: int('limit'), before: int('before') };
+			const savedDirectory = url.searchParams.get('savedClaudeDirectory');
+			if (savedDirectory !== null) {
+				if (!isResumeId(id) || !path.isAbsolute(savedDirectory)) throw new HttpError(400, 'a saved Claude session id and directory are required');
+				const cwd = await sandbox.resolve(savedDirectory);
+				const history = await resumeTranscript({ agent: 'claude', cwd, id, claudeHome });
+				if (!history) throw new HttpError(404, 'Claude Code no longer has the saved transcript for this conversation.');
+				return agents.savedClaudeTimeline({ id, cwd, file: history.file }, after, page);
+			}
+			// A session brought back after a restart reads its history first.
+			await agents.ready(id);
+			return agents.timeline(id, after, page);
 		},
 
 		[Routes.agentsSetup]: async () => {
@@ -1105,9 +1145,13 @@ export function createAgentServer({
 		[Routes.agentsHistory]: async (url) => {
 			const session = agents.session(url.searchParams.get('session') ?? '');
 			if (!session) throw new HttpError(404, 'no such session');
-			const found = await listHistory({ agent: session.agent, cwd: session.cwd || sandbox.root, home, codexHome });
+			const found = await listHistory({ agent: session.agent, cwd: session.cwd || sandbox.root, home, claudeHome, codexHome });
 			return { sessions: found.filter((h) => h.id !== session.id) };
 		},
+
+		[Routes.agentsRecent]: async () => ({
+			sessions: await listRecentConversations({ sandbox, claudeHome, codexHome, canResume: (id) => agents.canResume(id) }),
+		}),
 
 		[Routes.buildsSchemes]: async (url) => listSchemes(await sandbox.resolve(url.searchParams.get('path')), { xcodebuild }),
 
@@ -1139,7 +1183,7 @@ export function createAgentServer({
 		},
 
 		[Routes.agentsLaunch]: async (url, req) => {
-			const { agent = 'claude', cwd, model, permissionMode, approvalPolicy, resume, cols, rows } = await readJson(req);
+			const { agent = 'claude', cwd, model, permissionMode, approvalPolicy, resume, replaceTerminal, cols, rows } = await readJson(req);
 			if (approvalPolicy !== undefined && !['on-request', 'never'].includes(approvalPolicy)) {
 				throw new HttpError(400, 'approvalPolicy must be on-request or never');
 			}
@@ -1158,11 +1202,11 @@ export function createAgentServer({
 			if (permissionMode !== undefined && !LAUNCH_MODES.includes(permissionMode)) {
 				throw new HttpError(400, `permissionMode must be one of ${LAUNCH_MODES.join(', ')}`);
 			}
-			if (resume !== undefined && (typeof resume !== 'string' || !/^[0-9a-f-]{8,64}$/i.test(resume))) {
+			if (resume !== undefined && !isResumeId(resume)) {
 				throw new HttpError(400, 'resume must be a session id');
 			}
-			if (resume && !agents.canResume(resume)) {
-				throw new HttpError(409, 'that session is still open; continue it where it runs, or end it first');
+			if (replaceTerminal !== undefined && (agent !== 'codex' || !resume || !isResumeId(replaceTerminal))) {
+				throw new HttpError(400, 'replacing a terminal requires its id and a Codex conversation to resume');
 			}
 			if (!(await installed(agent))) {
 				throw Object.assign(new HttpError(400, `${launcher.name} is not installed on this computer (no \`${launcher.command}\` command).`), {
@@ -1175,7 +1219,15 @@ export function createAgentServer({
 			}
 			// A new Codex session gets its model named, so it shows from the start (resumed ones keep theirs).
 			const startModel = model ?? (agent === 'codex' && !resume ? await codexDefaultModel() : null);
+			const noDaemon = agent === 'codex' && await supportsCodexNoDaemon();
 			const id = resume ?? randomUUID();
+			const history = resume ? await resumeTranscript({ agent, cwd: dir, id, claudeHome, codexHome }) : null;
+			if (resume && agent === 'claude') {
+				await agents.ready(id);
+				if (!history && agents.session(id)?.historyMissing) {
+					throw new HttpError(404, 'Claude Code no longer has the saved transcript for this conversation.');
+				}
+			}
 			if (uploadsDir) await fs.mkdir(uploadsDir, { recursive: true, mode: 0o700 });
 			const argv = [
 				launcher.command,
@@ -1185,16 +1237,38 @@ export function createAgentServer({
 					model: startModel,
 					permissionMode: agent === 'claude' ? permissionMode : undefined,
 					approvalPolicy: agent === 'codex' ? (approvalPolicy ?? 'on-request') : undefined,
+					noDaemon,
 				}),
 			];
-			const term = sessions.create({
-				cols: Number.isInteger(cols) && cols > 0 ? cols : 80,
-				rows: Number.isInteger(rows) && rows > 0 ? rows : 24,
-				cwd: dir,
-				env: { ...terminalEnv(), ...launcher.env },
-				command: argv,
-			});
-			return { terminal: term.id, session: agents.launched({ id, terminal: term.id, cwd: dir, agent, model: startModel }) };
+			if (replacingCodex.has(id)) throw new HttpError(409, 'Codex is already switching terminals for this conversation');
+			if (replaceTerminal !== undefined) replacingCodex.add(id);
+			try {
+				if (replaceTerminal !== undefined) {
+					const current = agents.session(id);
+					const previous = sessions.get(replaceTerminal);
+					const owners = agents.sessions().filter((session) => session.terminal === replaceTerminal && session.state !== 'ended');
+					if (!history || current?.agent !== 'codex' || current.cwd !== dir || !current.canReplaceCodexTerminal ||
+						current.terminal !== replaceTerminal || owners.length !== 1 || previous?.command?.[0] !== launcher.command) {
+						throw new HttpError(409, 'Code Remote can only replace the dedicated Codex terminal that still owns this conversation.');
+					}
+					if (!(await previous.closeForResume())) throw new HttpError(409, 'The previous Codex terminal is still closing. Try again when it exits.');
+				}
+				// Check immediately before registering the terminal, after all asynchronous setup.
+				if (resume && !agents.canResume(resume)) {
+					if (agent === 'codex') throw Object.assign(new HttpError(409, 'This Codex conversation is open elsewhere. Close it there, then tap Retry Here.'), { code: 'ECODEXOPEN' });
+					throw new HttpError(409, 'that session is still open; continue it where it runs, or end it first');
+				}
+				const term = sessions.create({
+					cols: Number.isInteger(cols) && cols > 0 ? cols : 80,
+					rows: Number.isInteger(rows) && rows > 0 ? rows : 24,
+					cwd: dir,
+					env: { ...terminalEnv(), ...launcher.env },
+					command: argv,
+				});
+				return { terminal: term.id, session: agents.launched({ id, terminal: term.id, cwd: dir, agent, model: startModel, history, resuming: resume !== undefined }) };
+			} finally {
+				if (replaceTerminal !== undefined) replacingCodex.delete(id);
+			}
 		},
 
 		[Routes.agentsPrompt]: async (url, req) => {
@@ -1202,14 +1276,21 @@ export function createAgentServer({
 			if (typeof text !== 'string' || !text.trim() || text.length > 100_000) {
 				throw new HttpError(400, 'text must be a non-empty string');
 			}
-			const { term } = typingTarget(id, { whileWaiting: false });
+			const { session, term } = typingTarget(id, { whileWaiting: false });
 			const paths = await attachmentPaths(attachments);
-			const typed = typeable([text.trim(), ...paths].join('\n'));
+			const files = paths.map((file, i) => ({ file, id: attachments[i], type: imageType(file) }));
+			const images = files.filter((file) => file.type);
+			// Codex recognizes an image when its path is the entire paste. Files like videos
+			// remain paths in the prompt. Quoting lets Codex parse paths that contain spaces.
+			const codexImages = session.agent === 'codex' ? images : [];
+			const textPaths = codexImages.length ? files.filter((file) => !file.type).map((file) => file.file) : paths;
+			const typed = typeable([text.trim(), ...textPaths].join('\n'));
+			const blocks = codexImages.length
+				? [`${typed}\n`, ...codexImages.map(({ file }) => `${typeable(isWindows ? `"${file}"` : shellQuote(file))}\n`)]
+				: [typed];
 			const prompt = randomUUID();
-			// Shown with the prompt once Claude Code reports it; other files stay paths in its text.
-			const images = paths.map((p, i) => ({ id: attachments[i], type: imageType(p) })).filter((i) => i.type);
-			agents.prompted(id, { id: prompt, text: typed, paths, images });
-			await typeInto(term, typed);
+			agents.prompted(id, { id: prompt, text: typed, paths, images: images.map(({ id, type }) => ({ id, type })) });
+			await typeInto(term, ...blocks);
 			return { prompt };
 		},
 
@@ -1254,7 +1335,10 @@ export function createAgentServer({
 				}
 				await typeInto(term, typeable(args?.trim() ? `${command} ${args.trim()}` : command));
 				// The transcript names the full model once it answers; until then, what was asked for.
-				if (command === '/model' && args?.trim()) agents.modelChosen(id, args.trim());
+				if (command === '/model' && args?.trim()) {
+					const model = session.agent === 'codex' ? args.trim().split(/\s+/)[0] : args.trim();
+					if (!model.startsWith('-')) agents.modelChosen(id, model);
+				}
 			} else if (action === 'set_mode') {
 				return { session: await setMode(id, mode) };
 			} else if (Object.hasOwn(KEYS, action)) {
