@@ -162,28 +162,32 @@ test('the hook going away withdraws the request', async () => {
 	ws.close();
 });
 
-test('presence frames say what a client shows', async () => {
+test('presence frames say what a client shows', async (t) => {
 	const { ws } = await watch();
-	const say = async (frame) => {
+	t.after(() => ws.close());
+	// Waits (on a loaded machine too) for the server to show what the frame says.
+	const until = async (shown) => {
+		for (const end = Date.now() + 5000; !shown() && Date.now() < end; ) await new Promise((r) => setTimeout(r, 10));
+	};
+	const say = (frame, shown) => {
 		ws.send(JSON.stringify({ type: 'presence', ...frame }));
-		await new Promise((r) => setTimeout(r, 50));
+		return until(shown);
 	};
 	assert.equal(server.clientInForeground(), false);
-	await say({ foreground: true });
-	assert.equal(server.clientInForeground(), true);
+	await say({ foreground: true }, () => server.clientInForeground());
 	assert.equal(server.clientShows({ session: 'any' }), true, 'an older app shows everything');
-	await say({ foreground: true, session: 's1', builds: false });
+	await say({ foreground: true, session: 's1', builds: false }, () => !server.clientShows({ session: 's2' }));
 	assert.equal(server.clientShows({ session: 's1' }), true);
 	assert.equal(server.clientShows({ session: 's2' }), false);
 	assert.equal(server.clientShows({ builds: true }), false);
-	await say({ foreground: true, session: null, builds: true });
+	await say({ foreground: true, session: null, builds: true }, () => server.clientShows({ builds: true }));
 	assert.equal(server.clientShows({ session: 's1' }), false);
 	assert.equal(server.clientShows({ builds: true }), true);
-	await say({ foreground: false });
+	await say({ foreground: false }, () => !server.clientInForeground());
 	assert.equal(server.clientInForeground(), false);
-	await say({ foreground: true, session: 's1' });
+	await say({ foreground: true, session: 's1' }, () => server.clientShows({ session: 's1' }));
 	ws.close();
-	await new Promise((r) => setTimeout(r, 50));
+	await until(() => !server.clientShows({ session: 's1' }));
 	assert.equal(server.clientShows({ session: 's1' }), false, 'a closed socket shows nothing');
 });
 

@@ -16,13 +16,20 @@ function stubPreview() {
 	};
 }
 
-async function setup() {
+/** Waits (on a loaded machine too) until `done` holds. */
+async function until(done) {
+	for (const end = Date.now() + 5000; !(await done()) && Date.now() < end; ) await new Promise((r) => setTimeout(r, 10));
+}
+
+async function setup(t) {
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'install-'));
 	const ipa = path.join(dir, 'Demo.ipa');
 	await fs.writeFile(ipa, 'ipa-bytes');
 	const preview = stubPreview();
 	const timers = [];
 	const links = new InstallLinks({ preview, now: () => 1_000, setTimer: (fn, ms) => timers.push({ fn, ms }) });
+	// Closed even when an assertion fails, or its server keeps the test file running.
+	t.after(() => links.close());
 	const app = { bundleId: 'app.demo', version: '1.2 <beta>', name: 'Demo & Co' };
 	return { ipa, preview, timers, links, app };
 }
@@ -33,8 +40,8 @@ function local(links, url) {
 	return `http://127.0.0.1:${links.port}${new URL(manifestUrl).pathname}`;
 }
 
-test('a link serves its manifest and app once, then 404', async () => {
-	const { ipa, preview, links, app } = await setup();
+test('a link serves its manifest and app once, then 404', async (t) => {
+	const { ipa, preview, links, app } = await setup(t);
 	const { url, expiresAt } = await links.create({ ipa, app });
 	assert.match(url, /^itms-services:\/\/\?action=download-manifest&url=https%3A%2F%2Ftunnel-1\.example\.devtunnels\.ms%2F[0-9a-f]{48}%2Fmanifest\.plist$/);
 	assert.equal(expiresAt, 1_000 + 10 * 60 * 1000);
@@ -49,15 +56,15 @@ test('a link serves its manifest and app once, then 404', async () => {
 	const appUrl = manifestUrl.replace('manifest.plist', 'app.ipa');
 	assert.equal(await (await fetch(appUrl)).text(), 'ipa-bytes');
 	// Ended with its download, and with it the public share.
-	await new Promise((r) => setTimeout(r, 50));
+	await until(() => preview.calls.length >= 4);
 	assert.equal((await fetch(manifestUrl)).status, 404);
 	assert.equal((await fetch(appUrl)).status, 404);
 	assert.deepEqual(preview.calls.slice(2), [['unshare', links.port], ['unforward', links.port]]);
 	links.close();
 });
 
-test('links expire, and the share ends with the last one', async () => {
-	const { ipa, preview, timers, links, app } = await setup();
+test('links expire, and the share ends with the last one', async (t) => {
+	const { ipa, preview, timers, links, app } = await setup(t);
 	const first = await links.create({ ipa, app });
 	const second = await links.create({ ipa, app });
 	// Shared once for both.
@@ -68,7 +75,7 @@ test('links expire, and the share ends with the last one', async () => {
 	assert.equal((await fetch(local(links, second.url))).status, 200);
 	assert.ok(!preview.calls.some((c) => c[0] === 'unshare'));
 	timers[1].fn();
-	await new Promise((r) => setTimeout(r, 20));
+	await until(() => preview.calls.some((c) => c[0] === 'unforward'));
 	assert.equal(links.size, 0);
 	assert.deepEqual(preview.calls.slice(-2), [['unshare', links.port], ['unforward', links.port]]);
 	// A new link shares again.
@@ -77,8 +84,8 @@ test('links expire, and the share ends with the last one', async () => {
 	links.close();
 });
 
-test('anything but a live token is 404', async () => {
-	const { ipa, links, app } = await setup();
+test('anything but a live token is 404', async (t) => {
+	const { ipa, links, app } = await setup(t);
 	await links.create({ ipa, app });
 	for (const p of ['/', '/manifest.plist', `/${'0'.repeat(48)}/manifest.plist`, '/../etc/passwd']) {
 		assert.equal((await fetch(`http://127.0.0.1:${links.port}${p}`)).status, 404, p);
