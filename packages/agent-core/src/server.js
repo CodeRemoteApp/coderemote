@@ -1226,10 +1226,10 @@ export function createAgentServer({
 			const terminalOptions = agent === 'codex' ? await supportedCodexTerminalOptions() : {};
 			const id = resume ?? randomUUID();
 			const history = resume ? await resumeTranscript({ agent, cwd: dir, id, claudeHome, codexHome }) : null;
-			if (resume && agent === 'claude') {
+			if (resume) {
 				await agents.ready(id);
 				if (!history && agents.session(id)?.historyMissing) {
-					throw new HttpError(404, 'Claude Code no longer has the saved transcript for this conversation.');
+					throw new HttpError(404, `${launcher.name} no longer has the saved transcript for this conversation.`);
 				}
 			}
 			if (uploadsDir) await fs.mkdir(uploadsDir, { recursive: true, mode: 0o700 });

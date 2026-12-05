@@ -27,7 +27,18 @@ function rolloutTurnId(record, current) {
 	return typeof payload?.turn_id === 'string' ? payload.turn_id : current;
 }
 
-/** Codex stores messages alongside potentially large tool payloads. Read a bounded tail. */
+/**
+ * The same reply as Codex's rollout, hooks and stored messages each give it: they join and trim
+ * a message's parts differently.
+ */
+export function sameReply(a, b) {
+	return a.replace(/\s+/g, ' ').trim() === b.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Codex stores messages alongside potentially large tool payloads. Read a bounded tail. `end` is
+ * missing when the file can't be read, so nothing follows it from an offset it never had.
+ */
 export async function readRollout(file, limit = 500) {
 	const tail = await readTranscriptTail(file, 8 * 1024 * 1024);
 	const entries = [];
@@ -41,13 +52,17 @@ export async function readRollout(file, limit = 500) {
 			const entry = codexMessage(record) ?? storedCodexReply(record);
 			const previous = entries.at(-1);
 			if (entry && !(entry.kind === 'assistant' && previous?.kind === 'assistant' &&
-				entry.text === previous.text && previous.turnId === turnId)) {
+				sameReply(entry.text, previous.text) && previous.turnId === turnId)) {
 				entries.push(turnId ? { ...entry, turnId } : entry);
 			}
 		} catch {}
 	}
 	const partial = tail?.text.slice(tail.text.lastIndexOf('\n') + 1) ?? '';
-	return Object.assign(entries.slice(-limit), { end: Math.max(0, (tail?.end ?? 0) - Buffer.byteLength(partial)), settings, turnId });
+	return Object.assign(entries.slice(-limit), {
+		...(tail ? { end: Math.max(0, tail.end - Buffer.byteLength(partial)) } : {}),
+		settings,
+		turnId,
+	});
 }
 
 function storedCodexReply(record) {

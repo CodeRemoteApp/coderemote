@@ -4,6 +4,9 @@
 import fs from 'node:fs/promises';
 
 const TAIL_BYTES = 2 * 1024 * 1024;
+// History reads further back, up to this much, while the tail holds fewer entries than asked for
+// (pasted images and long tool results take up most of a transcript's bytes).
+const MAX_TAIL_BYTES = 32 * 1024 * 1024;
 
 function textOf(content) {
 	if (typeof content === 'string') return content;
@@ -62,6 +65,19 @@ function* entriesOf(record) {
 	}
 }
 
+/** The offset just past the next newline at or after `from`, or null if none is written yet. */
+async function nextLine(handle, from, size) {
+	const buf = Buffer.alloc(64 * 1024);
+	for (let at = from; at < size; ) {
+		const { bytesRead } = await handle.read(buf, 0, Math.min(buf.length, size - at), at);
+		if (!bytesRead) return null;
+		const i = buf.subarray(0, bytesRead).indexOf(0x0a);
+		if (i >= 0) return at + i + 1;
+		at += bytesRead;
+	}
+	return null;
+}
+
 function parse(text) {
 	const entries = [];
 	for (const line of text.split('\n')) {
@@ -73,16 +89,21 @@ function parse(text) {
 	return entries;
 }
 
-/** A bounded tail of whole records and the byte offset read up to, or null if unreadable. */
+/**
+ * A bounded tail of whole records and the byte offset read up to, or null if unreadable.
+ * `whole` says whether it starts at the beginning of the file.
+ */
 export async function readTranscriptTail(file, maxBytes = TAIL_BYTES) {
 	let text;
 	let end = 0;
+	let whole = false;
 	try {
 		const handle = await fs.open(file, 'r');
 		try {
 			const { size } = await handle.stat();
 			end = size;
 			const start = Math.max(0, size - maxBytes);
+			whole = start === 0;
 			const buf = Buffer.alloc(size - start);
 			await handle.read(buf, 0, buf.length, start);
 			text = buf.toString('utf8');
@@ -94,15 +115,20 @@ export async function readTranscriptTail(file, maxBytes = TAIL_BYTES) {
 	} catch {
 		return null;
 	}
-	return { text, end };
+	return { text, end, whole };
 }
 
 /** The last `limit` timeline entries, with the next byte offset in `end`. */
 export async function readTranscript(file, limit = 500) {
-	const tail = await readTranscriptTail(file);
-	if (!tail) return [];
+	let tail;
+	let all;
+	for (let bytes = TAIL_BYTES; ; bytes *= 4) {
+		tail = await readTranscriptTail(file, bytes);
+		if (!tail) return [];
+		all = parse(tail.text);
+		if (tail.whole || bytes >= MAX_TAIL_BYTES || all.filter((e) => e.kind !== 'title' && e.kind !== 'model').length >= limit) break;
+	}
 	// A title only matters as the latest one, which may lie before the entries kept.
-	const all = parse(tail.text);
 	// So does the model, which answers the next turn too.
 	const title = all.findLast((e) => e.kind === 'title');
 	const model = all.findLast((e) => e.kind === 'model');
@@ -115,7 +141,8 @@ export async function readTranscript(file, limit = 500) {
 
 /**
  * Entries of the records written to a transcript since byte `offset` (whole lines only), and
- * the offset to read from next; null when it can't be read.
+ * the offset to read from next; null when it can't be read. A record too long to read at once
+ * (a pasted image) is skipped, so the ones after it still arrive.
  */
 export async function readTranscriptSince(file, offset) {
 	try {
@@ -126,7 +153,11 @@ export async function readTranscriptSince(file, offset) {
 			const buf = Buffer.alloc(Math.min(size - offset, TAIL_BYTES));
 			await handle.read(buf, 0, buf.length, offset);
 			const last = buf.lastIndexOf(0x0a);
-			if (last < 0) return { entries: [], end: offset };
+			if (last < 0) {
+				if (buf.length < TAIL_BYTES) return { entries: [], end: offset };
+				const skipped = await nextLine(handle, offset + buf.length, size);
+				return { entries: [], end: skipped ?? offset };
+			}
 			return { entries: parse(buf.subarray(0, last + 1).toString('utf8')), end: offset + last + 1 };
 		} finally {
 			await handle.close();

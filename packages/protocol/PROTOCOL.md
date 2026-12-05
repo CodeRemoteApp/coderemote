@@ -618,7 +618,8 @@ transcript (with new `seq` numbers above the old ones), so clients reload it.
 A session is `{ id, agent, cwd, title, state, terminal, startedAt, lastActivityAt, pending,
 starting, error, capabilities, permissionMode, model, reasoningEffort, permissionProfile, historyMissing?, turnStartedAt? }`.
 `reasoningEffort` and `permissionProfile` are optional settings reported by Codex's thread.
-`historyMissing` is true when a restored Claude session's transcript could not be read.
+`historyMissing` is true when a restored session's saved history (Claude Code's transcript or Codex's
+rollout) could not be read.
 `turnStartedAt` is the start of the current turn, or null while no turn is running.
 `resumePending` is true while the agent waits for the local Codex terminal to open the conversation.
 `resumeConflict` is true when that terminal found another writer. Prompts and session keys are

@@ -4,13 +4,17 @@ import { randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
 import { HttpError } from './sandbox.js';
-import { RolloutTail, codexItem, readRollout } from './codex-rollout.js';
+import fs from 'node:fs/promises';
+import { RolloutTail, codexItem, readRollout, sameReply } from './codex-rollout.js';
 import { readTranscript, readTranscriptSince } from './transcript.js';
 import { attachedFiles } from './uploads.js';
 
 const MAX_ENTRIES = 500;
 // Entries of a session without a transcript to read them again from, kept across restarts.
 const SAVED_ENTRIES = 200;
+// Saved conversations read for clients, kept while their transcript is unchanged so paging back
+// through one doesn't read and parse it again for each page.
+const SAVED_CACHE = 4;
 const MAX_TEXT = 16 * 1024;
 const MAX_TITLE = 80;
 const ENDED_TTL = 24 * 60 * 60 * 1000;
@@ -206,6 +210,8 @@ export class AgentHub extends EventEmitter {
 	#rolloutTail;
 	// Terminal id -> the tail of its output, for a footer split across chunks.
 	#footers = new Map();
+	// Transcript file -> { stamp, session } of the saved conversations read last (SAVED_CACHE).
+	#saved = new Map();
 	// Session id -> callbacks waiting for the footer to show a mode.
 	#modeWaiters = new Map();
 
@@ -274,7 +280,13 @@ export class AgentHub extends EventEmitter {
 	 * permission mode follows its footer.
 	 */
 	terminalOutput(terminal, buf) {
-		const s = [...this.#sessions.values()].find((x) => x.terminal === terminal && x.state !== 'ended');
+		let s = null;
+		for (const x of this.#sessions.values()) {
+			if (x.terminal === terminal && x.state !== 'ended') {
+				s = x;
+				break;
+			}
+		}
 		if (!s) {
 			this.#footers.delete(terminal);
 			return;
@@ -437,8 +449,19 @@ export class AgentHub extends EventEmitter {
 
 	/** Reads a saved Claude conversation without starting or registering a live session. */
 	async savedClaudeTimeline({ id, cwd, file }, after, { limit, before }) {
-		const s = new AgentSession({ id, agent: 'claude', cwd, terminal: null, now: this.#now() });
-		if (!(await this.#backfill(s, file))) throw new HttpError(404, 'Claude Code no longer has the saved transcript for this conversation.');
+		const missing = () => new HttpError(404, 'Claude Code no longer has the saved transcript for this conversation.');
+		const stat = await fs.stat(file).catch(() => null);
+		if (!stat) throw missing();
+		const stamp = `${id}:${cwd}:${stat.size}:${stat.mtimeMs}`;
+		let s = this.#saved.get(file)?.stamp === stamp ? this.#saved.get(file).session : null;
+		if (!s) {
+			s = new AgentSession({ id, agent: 'claude', cwd, terminal: null, now: this.#now() });
+			if (!(await this.#backfill(s, file))) throw missing();
+		}
+		// Most recently read last, so the oldest is dropped first.
+		this.#saved.delete(file);
+		this.#saved.set(file, { stamp, session: s });
+		if (this.#saved.size > SAVED_CACHE) this.#saved.delete(this.#saved.keys().next().value);
 		return this.#timelinePage(s, after, limit, before);
 	}
 
@@ -523,7 +546,7 @@ export class AgentHub extends EventEmitter {
 				s.entries = Array.isArray(r.entries) ? r.entries.filter((e) => Number.isInteger(e?.seq) && e.seq <= s.seq) : [];
 			}
 			this.#sessions.set(s.id, s);
-			if (s.agent === 'codex' && s.transcriptPath) s.ready = this.#recoverCodex(s);
+			if (s.agent === 'codex' && s.transcriptPath) s.ready = this.#recoverCodex(s, s.lastActivityAt, { restored: true });
 		}
 	}
 
@@ -772,7 +795,12 @@ export class AgentHub extends EventEmitter {
 			if (s.state === 'ended' && s.endedAt < cutoff) {
 				s.tail?.stop();
 				this.#sessions.delete(s.id);
+				this.#modeWaiters.delete(s.id);
 			}
+		}
+		// The tail of a terminal no live session runs in any more (its agent quit to the shell).
+		for (const terminal of this.#footers.keys()) {
+			if (![...this.#sessions.values()].some((s) => s.terminal === terminal && s.state !== 'ended')) this.#footers.delete(terminal);
 		}
 	}
 
@@ -934,8 +962,21 @@ export class AgentHub extends EventEmitter {
 		s.tail.poll?.().catch(() => {});
 	}
 
-	async #recoverCodex(s, lastActivityAt = s.lastActivityAt) {
+	/**
+	 * Adds what Codex's rollout holds past the entries kept. A restored session whose rollout is
+	 * gone ends with `historyMissing`, as a Claude one does without its transcript.
+	 */
+	async #recoverCodex(s, lastActivityAt = s.lastActivityAt, { restored = false } = {}) {
 		const entries = await readRollout(s.transcriptPath, MAX_ENTRIES);
+		if (restored && !Number.isInteger(entries.end)) {
+			s.historyMissing = true;
+			if (s.state !== 'ended') {
+				s.state = 'ended';
+				s.endedAt = this.#now();
+			}
+			this.#emitSession(s);
+			return;
+		}
 		this.#applyCodexSettings(s, entries.settings);
 		const last = s.entries.findLast((e) => (e.kind === 'assistant' || e.kind === 'prompt') && typeof e.text === 'string');
 		const matchesLast = (e) => e.kind === last.kind && (last.kind === 'prompt'
@@ -1082,7 +1123,7 @@ export class AgentHub extends EventEmitter {
 		const lastPrompt = s.entries.findLastIndex((e) => e.kind === 'prompt');
 		const knownTurn = turnId && s.entries.some((e) => e.kind === 'prompt' && e.turnId === turnId);
 		const entries = knownTurn ? s.entries.filter((e) => e.turnId === turnId) : s.entries.slice(lastPrompt + 1);
-		if (entries.some((e) => e.kind === 'assistant' && e.text.trim() === text)) return;
+		if (entries.some((e) => e.kind === 'assistant' && sameReply(e.text, text))) return;
 		this.#entry(s, { kind: 'assistant', text, ...(turnId ? { turnId } : {}) });
 		s.lastActivityAt = this.#now();
 		this.#emitSession(s);
