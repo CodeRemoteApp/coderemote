@@ -1,5 +1,8 @@
 // Codex sessions, from hook payloads recorded with Codex 0.165 (paths shortened).
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
 import { AgentHub } from '../src/agents.js';
 
@@ -127,6 +130,40 @@ test('without a terminal from the hook, the only Codex placeholder in that folde
 	assert.ok(g.session('x1') && g.session('x2'));
 });
 
+test('an untagged hook cannot claim a resuming Codex terminal, which can recover after a retry there', async () => {
+	const h = hub();
+	const id = common.session_id;
+	const terminal = 'resuming-terminal';
+	h.launched({ id, terminal, cwd: common.cwd, agent: 'codex', resuming: true });
+	h.terminalOutput(terminal, Buffer.from('Resuming session…\n› Ask Codex to do anything'));
+	await h.handle(ev.prompt, { agent: 'codex' });
+	assert.equal(h.session(id).resumePending, true);
+	assert.equal(h.timeline(id).entries.length, 0);
+
+	h.terminalOutput(terminal, Buffer.from('This conversation is open in another app. Press R to continue here.'));
+	assert.equal(h.session(id).resumeConflict, true);
+	await h.handle({ ...ev.start, session_id: 'other-thread' }, { agent: 'codex' });
+	assert.equal(h.session('other-thread').terminal, null);
+	assert.equal(h.session(id).terminal, terminal);
+
+	h.terminalOutput(terminal, Buffer.from('\x1b[2J\x1b[1m› Ask Codex to do anything\x1b[0m'));
+	assert.equal(h.session(id).resumeConflict, undefined);
+	assert.equal(h.session(id).resumePending, undefined);
+	await h.handle({ ...ev.start, hook_event_name: 'SessionEnd' }, { agent: 'codex' });
+	assert.equal(h.session(id).state, 'idle');
+	await h.handle(ev.prompt, { agent: 'codex' });
+	assert.equal(h.timeline(id).entries.at(-1).kind, 'prompt');
+});
+
+test('a successful inline resume can be recognized before the first hook', () => {
+	const h = hub();
+	h.launched({ id: common.session_id, terminal: 'inline', cwd: common.cwd, agent: 'codex', resuming: true });
+	h.terminalOutput('inline', Buffer.from('Resuming session…\n› Ask Codex to do anything'));
+	assert.equal(h.session(common.session_id).resumePending, true);
+	h.terminalOutput('inline', Buffer.from('\x1b[2J› Ask Codex to do anything\n71% context left'));
+	assert.equal(h.session(common.session_id).resumePending, undefined);
+});
+
 test('what Codex says between tools and what its patches did come from the rollout', async () => {
 	let feed;
 	const h = hub({ rolloutTail: (file, onItem) => ((feed = onItem), { poll: async () => {}, stop() {} }) });
@@ -157,9 +194,6 @@ test('what Codex says between tools and what its patches did come from the rollo
 
 test('the rollout is followed from where it ended, across partly written lines', async () => {
 	const { RolloutTail } = await import('../src/codex-rollout.js');
-	const fs = await import('node:fs/promises');
-	const os = await import('node:os');
-	const path = await import('node:path');
 	const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'rollout-')), 'r.jsonl');
 	const line = (text) => JSON.stringify({ type: 'event_msg', payload: { type: 'item_completed', item: { type: 'AgentMessage', content: [{ type: 'Text', text }] } } });
 	await fs.writeFile(file, `${line('old history')}\n`);
@@ -177,9 +211,6 @@ test('the rollout is followed from where it ended, across partly written lines',
 
 test('a restored Codex session catches up on the final reply and follows prompts and settings without hooks', async (t) => {
 	const { RolloutTail } = await import('../src/codex-rollout.js');
-	const fs = await import('node:fs/promises');
-	const os = await import('node:os');
-	const path = await import('node:path');
 	const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-sync-'));
 	t.after(() => fs.rm(dir, { recursive: true, force: true }));
 	const file = path.join(dir, 'rollout.jsonl');
@@ -221,6 +252,71 @@ test('a restored Codex session catches up on the final reply and follows prompts
 	]);
 });
 
+test('restart recovery keeps repeated prompt and reply text in distinct Codex turns', async (t) => {
+	const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'codex-repeated-'));
+	t.after(() => fs.rm(dir, { recursive: true, force: true }));
+	const file = path.join(dir, 'rollout.jsonl');
+	const now = Date.now() - 30_000;
+	const message = (offset, role, text) => ({
+		timestamp: new Date(now + offset).toISOString(),
+		type: 'response_item',
+		payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] },
+	});
+	const start = (turnId) => ({ type: 'event_msg', payload: { type: 'task_started', turn_id: turnId } });
+	const rows = [
+		start('first'), message(0, 'user', 'Continue'), message(1000, 'assistant', 'OK'),
+		start('second'), message(2000, 'user', 'Continue'), message(3000, 'assistant', 'OK'),
+	];
+	await fs.writeFile(file, rows.map((row) => JSON.stringify(row)).join('\n') + '\n');
+	for (const turnId of ['first', undefined]) {
+		const h = hub();
+		const id = common.session_id;
+		h.restore([{
+			id, agent: 'codex', cwd: common.cwd, state: 'idle', terminal: 'closed-terminal',
+			lastActivityAt: now + 1500, transcriptPath: file, seq: 2, entries: [
+				{ seq: 1, kind: 'prompt', time: now, text: 'Continue', turnId },
+				{ seq: 2, kind: 'assistant', time: now + 1000, text: 'OK', turnId },
+			],
+		}]);
+		await h.ready(id);
+		assert.deepEqual(h.timeline(id).entries.map((entry) => entry.text), ['Continue', 'OK', 'Continue', 'OK']);
+	}
+});
+
+test('a late Codex rollout does not duplicate an earlier turn or end the turn now running', async () => {
+	let rollout;
+	let finish;
+	const h = hub({
+		rolloutTail: (file, onItem, onTurnEnd, { onMessage }) => {
+			rollout = onMessage;
+			finish = onTurnEnd;
+			return { poll: async () => {}, stop() {} };
+		},
+	});
+	await h.handle(ev.start, { agent: 'codex' });
+	await h.handle({ ...ev.prompt, turn_id: 'first', prompt: 'Continue' }, { agent: 'codex' });
+	await h.handle({ ...ev.stop, turn_id: 'first', last_assistant_message: 'OK' }, { agent: 'codex' });
+	await h.handle({ ...ev.prompt, turn_id: 'second', prompt: 'Continue' }, { agent: 'codex' });
+	rollout({ kind: 'prompt', turnId: 'first', text: 'Continue' });
+	rollout({ kind: 'assistant', turnId: 'first', text: 'OK' });
+	finish(null, 'OK', 'first');
+	await h.handle({ ...ev.stop, turn_id: 'first', last_assistant_message: 'OK' }, { agent: 'codex' });
+	const id = common.session_id;
+	assert.equal(h.session(id).state, 'running');
+
+	const opening = opened(h);
+	const permission = h.handle({ ...ev.permission, turn_id: 'second' }, { agent: 'codex' });
+	const request = await opening;
+	await h.handle({ ...ev.prompt, turn_id: 'first', prompt: 'Continue' }, { agent: 'codex' });
+	assert.equal(h.session(id).state, 'waiting');
+	h.answer({ request: request.id, behavior: 'deny' });
+	await permission;
+
+	rollout({ kind: 'assistant', turnId: 'second', text: 'OK' });
+	assert.deepEqual(h.timeline(id).entries.filter((e) => e.text).map((e) => [e.turnId, e.text]),
+		[['first', 'Continue'], ['first', 'OK'], ['second', 'Continue'], ['second', 'OK']]);
+});
+
 test('a turn that failed ends from the rollout, with its error; Stop does not end it twice', async () => {
 	let turnEnd;
 	const h = hub({ rolloutTail: (file, onItem, onTurnEnd) => ((turnEnd = onTurnEnd), { poll: async () => {}, stop() {} }) });
@@ -249,18 +345,15 @@ test('a turn that ended normally waits for Stop, and ends without it if it never
 	const ends = h.timeline(common.session_id).entries.filter((e) => e.kind === 'turn_end');
 	assert.deepEqual(ends.map((e) => e.error), [undefined]);
 	// Stop in time: the rollout's end gives way to it.
-	await h.handle(ev.prompt, { agent: 'codex' });
+	await h.handle({ ...ev.prompt, turn_id: 'second-turn' }, { agent: 'codex' });
 	turnEnd(null);
-	await h.handle(ev.stop, { agent: 'codex' });
+	await h.handle({ ...ev.stop, turn_id: 'second-turn' }, { agent: 'codex' });
 	t.mock.timers.tick(3000);
 	assert.equal(h.timeline(common.session_id).entries.filter((e) => e.kind === 'turn_end').length, 2);
 });
 
 test('the rollout reports how turns end', async () => {
 	const { RolloutTail } = await import('../src/codex-rollout.js');
-	const fs = await import('node:fs/promises');
-	const os = await import('node:os');
-	const path = await import('node:path');
 	const file = path.join(await fs.mkdtemp(path.join(os.tmpdir(), 'rollout-')), 'r.jsonl');
 	await fs.writeFile(file, '');
 	const ends = [];

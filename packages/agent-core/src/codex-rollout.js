@@ -22,22 +22,32 @@ export function codexMessage(record) {
 	return text ? { time: Date.parse(record.timestamp) || 0, kind: isUser ? 'prompt' : 'assistant', text } : null;
 }
 
+function rolloutTurnId(record, current) {
+	const payload = record?.payload;
+	return typeof payload?.turn_id === 'string' ? payload.turn_id : current;
+}
+
 /** Codex stores messages alongside potentially large tool payloads. Read a bounded tail. */
 export async function readRollout(file, limit = 500) {
 	const tail = await readTranscriptTail(file, 8 * 1024 * 1024);
 	const entries = [];
 	const settings = {};
+	let turnId;
 	for (const line of (tail?.text ?? '').split('\n')) {
 		try {
 			const record = JSON.parse(line);
+			turnId = rolloutTurnId(record, turnId);
 			Object.assign(settings, codexSettings(record));
 			const entry = codexMessage(record) ?? storedCodexReply(record);
 			const previous = entries.at(-1);
-			if (entry && !(entry.kind === 'assistant' && previous?.kind === 'assistant' && entry.text === previous.text)) entries.push(entry);
+			if (entry && !(entry.kind === 'assistant' && previous?.kind === 'assistant' &&
+				entry.text === previous.text && previous.turnId === turnId)) {
+				entries.push(turnId ? { ...entry, turnId } : entry);
+			}
 		} catch {}
 	}
 	const partial = tail?.text.slice(tail.text.lastIndexOf('\n') + 1) ?? '';
-	return Object.assign(entries.slice(-limit), { end: Math.max(0, (tail?.end ?? 0) - Buffer.byteLength(partial)), settings });
+	return Object.assign(entries.slice(-limit), { end: Math.max(0, (tail?.end ?? 0) - Buffer.byteLength(partial)), settings, turnId });
 }
 
 function storedCodexReply(record) {
@@ -101,10 +111,12 @@ export class RolloutTail {
 	#onTurnEnd;
 	#onMessage;
 	#onSettings;
+	#turnId;
 
-	constructor(file, onItem, onTurnEnd = () => {}, { offset = null, onMessage = () => {}, onSettings = () => {} } = {}) {
+	constructor(file, onItem, onTurnEnd = () => {}, { offset = null, turnId, onMessage = () => {}, onSettings = () => {} } = {}) {
 		this.#file = file;
 		this.#offset = offset;
+		this.#turnId = turnId;
 		this.#onItem = onItem;
 		this.#onTurnEnd = onTurnEnd;
 		this.#onMessage = onMessage;
@@ -117,6 +129,12 @@ export class RolloutTail {
 		return this.#reading ??= this.#read().finally(() => { this.#reading = null; });
 	}
 
+	async catchUp() {
+		// An outstanding poll can have captured the file size before the latest hook.
+		if (this.#reading) await this.#reading;
+		await this.poll();
+	}
+
 	async #read() {
 		const handle = await fs.open(this.#file, 'r');
 		try {
@@ -126,6 +144,7 @@ export class RolloutTail {
 				this.#offset = size;
 				this.#partial = '';
 				this.#decoder = new StringDecoder('utf8');
+				this.#turnId = undefined;
 				return;
 			}
 			if (size === this.#offset) return;
@@ -146,21 +165,22 @@ export class RolloutTail {
 	#record(line) {
 		let record;
 		try { record = JSON.parse(line); } catch { return; }
+		this.#turnId = rolloutTurnId(record, this.#turnId);
 		const settings = codexSettings(record);
 		if (settings) this.#onSettings(settings);
 		const message = codexMessage(record);
-		if (message?.kind === 'assistant') this.#onMessage(message);
+		if (message?.kind === 'assistant') this.#onMessage({ ...message, turnId: this.#turnId });
 		if (record?.type !== 'event_msg') return;
 		const p = record.payload;
 		if (p?.type === 'item_completed') {
 			if (p.item?.type === 'UserMessage' && Array.isArray(p.item.content)) {
 				const text = p.item.content.filter((part) => part?.type === 'text' && typeof part.text === 'string').map((part) => part.text).join('\n');
-				this.#onMessage({ kind: 'prompt', text, turnId: p.turn_id });
-			} else this.#onItem(p.item);
+				this.#onMessage({ kind: 'prompt', text, turnId: this.#turnId });
+			} else this.#onItem(p.item, this.#turnId);
 		} else if (p?.type === 'task_complete') {
 			const error = typeof p.error?.message === 'string' ? p.error.message.trim() : '';
 			const last = typeof p.last_agent_message === 'string' ? p.last_agent_message.trim() : '';
-			this.#onTurnEnd(error || null, last, p.turn_id);
+			this.#onTurnEnd(error || null, last, this.#turnId);
 		}
 	}
 

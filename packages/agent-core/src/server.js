@@ -38,7 +38,7 @@ import { draftCommitMessage } from './commit-message.js';
 import { TunnelHandoff } from './handoff.js';
 import { LANDING_HTML } from './landing.js';
 import { lanAddresses as defaultLanAddresses } from './lan.js';
-import { isListening, killListener, listPorts } from './ports.js';
+import { isListening, killListener, listPorts, processTerminal } from './ports.js';
 import { PushSender, userActiveHere } from './push.js';
 import { detail, InspectingProxy } from './inspector.js';
 import { capture, commandExists, interactiveShell, isWindows, shellQuote } from './platform.js';
@@ -388,13 +388,13 @@ export function createAgentServer({
 	 * terminal here (started elsewhere), has ended, or (unless `whileWaiting`) waits on a request,
 	 * whose dialog would take the keystrokes.
 	 */
-	function typingTarget(id, { whileWaiting }) {
+	function typingTarget(id, { whileWaiting, allowOpening = false }) {
 		const session = typeof id === 'string' ? agents.session(id) : null;
 		// (The keys a session takes depend on its agent; see `capabilities.keys`.)
 		if (!session) throw new HttpError(404, 'no such session');
 		const term = session.terminal && session.state !== 'ended' ? sessions.get(session.terminal) : null;
 		if (!term) throw new HttpError(409, 'this session runs outside Code Remote; it can be followed but not typed into');
-		if (!whileWaiting && (session.resumeConflict || replacingCodex.has(id))) {
+		if (!allowOpening && (session.resumePending || session.resumeConflict || replacingCodex.has(id))) {
 			throw new HttpError(409, 'Codex is read-only until this conversation opens here');
 		}
 		if (!whileWaiting && session.agent === 'claude' && session.starting) {
@@ -469,9 +469,11 @@ export function createAgentServer({
 			// Codex's sandbox reads anywhere already; --add-dir would make the uploads writable.
 			// Without -a, recent Codex rejects every escalation outright ("granular" policy), so a
 			// session started here asks, and its requests reach the phone or the terminal.
-			args: ({ resume, model, approvalPolicy, noDaemon }) => [
+			args: ({ resume, model, approvalPolicy, noDaemon, noAltScreen }) => [
 				...(noDaemon ? ['--no-daemon'] : []),
 				...(resume ? ['resume', resume] : []),
+				// Inline mode leaves scrollback to the terminal so iPhone swipes can scroll it.
+				...(noAltScreen ? ['--no-alt-screen'] : []),
 				...(model ? ['-m', model] : []),
 				...(approvalPolicy ? ['-a', approvalPolicy] : []),
 			],
@@ -490,13 +492,15 @@ export function createAgentServer({
 		return commandExists(launchers[agent].command);
 	}
 
-	// A terminal we manage should own its Codex process instead of attaching to a daemon that
-	// may have been started with different credentials or outside this terminal's environment.
-	let codexNoDaemon;
-	function supportsCodexNoDaemon() {
-		return codexNoDaemon ??= capture([codexCommand, '--help'], { timeout: 4000 }).then((help) => {
-			if (help == null) codexNoDaemon = undefined;
-			return /^[ \t]*--no-daemon(?:\s|$)/m.test(help ?? '');
+	// A managed terminal owns its Codex process and preserves its scrollback where supported.
+	let codexTerminalOptions;
+	function supportedCodexTerminalOptions() {
+		return codexTerminalOptions ??= capture([codexCommand, '--help'], { timeout: 4000 }).then((help) => {
+			if (help == null) codexTerminalOptions = undefined;
+			return {
+				noDaemon: /^[ \t]*--no-daemon(?:\s|$)/m.test(help ?? ''),
+				noAltScreen: /^[ \t]*--no-alt-screen(?:\s|$)/m.test(help ?? ''),
+			};
 		});
 	}
 
@@ -1219,7 +1223,7 @@ export function createAgentServer({
 			}
 			// A new Codex session gets its model named, so it shows from the start (resumed ones keep theirs).
 			const startModel = model ?? (agent === 'codex' && !resume ? await codexDefaultModel() : null);
-			const noDaemon = agent === 'codex' && await supportsCodexNoDaemon();
+			const terminalOptions = agent === 'codex' ? await supportedCodexTerminalOptions() : {};
 			const id = resume ?? randomUUID();
 			const history = resume ? await resumeTranscript({ agent, cwd: dir, id, claudeHome, codexHome }) : null;
 			if (resume && agent === 'claude') {
@@ -1237,7 +1241,7 @@ export function createAgentServer({
 					model: startModel,
 					permissionMode: agent === 'claude' ? permissionMode : undefined,
 					approvalPolicy: agent === 'codex' ? (approvalPolicy ?? 'on-request') : undefined,
-					noDaemon,
+					...terminalOptions,
 				}),
 			];
 			if (replacingCodex.has(id)) throw new HttpError(409, 'Codex is already switching terminals for this conversation');
@@ -1352,7 +1356,7 @@ export function createAgentServer({
 
 		[Routes.agentsStop]: async (url, req) => {
 			const { session: id } = await readJson(req);
-			const { term } = typingTarget(id, { whileWaiting: true });
+			const { term } = typingTarget(id, { whileWaiting: true, allowOpening: true });
 			// Closing the terminal hangs up on the agent; one that ignores it is killed.
 			term.kill();
 			setTimeout(() => {
@@ -1455,19 +1459,27 @@ export function createAgentServer({
 	/** A hook event from `coderemote hook`; a PermissionRequest is held open until it resolves. */
 	async function hookDelivery(url, req, res) {
 		if (!hookAuthorized(req)) return sendJson(res, 401, { error: 'unauthorized' });
-		plugins[url.searchParams.get('agent') || 'claude'] = { installed: true, checkedAt: Date.now() };
-		const terminal = url.searchParams.get('terminal');
+		const agent = url.searchParams.get('agent') || 'claude';
+		plugins[agent] = { installed: true, checkedAt: Date.now() };
 		// The hook is killed when the computer answers first, which closes this connection.
 		const closed = new AbortController();
 		res.on('close', () => {
 			if (!res.writableFinished) closed.abort();
 		});
 		try {
-			const output = await agents.handle(await readJson(req), {
-				agent: url.searchParams.get('agent') || 'claude',
-				terminal: terminal && sessions.get(terminal) ? terminal : null,
-				signal: closed.signal,
-			});
+			const event = await readJson(req);
+			const namedTerminal = url.searchParams.get('terminal');
+			let terminal = namedTerminal && sessions.get(namedTerminal) ? namedTerminal : null;
+			const session = agent === 'codex' && agents.session(event?.session_id);
+			if (!terminal && (session?.resumePending || session?.resumeConflict ||
+				(session?.terminal && event?.hook_event_name === 'SessionEnd'))) {
+				const owner = sessions.get(session.terminal);
+				if (owner) {
+					terminal = await processTerminal(Number(url.searchParams.get('pid')), new Map([[owner.pty.pid, owner.id]]));
+					if (!sessions.get(terminal)) terminal = null;
+				}
+			}
+			const output = await agents.handle(event, { agent, terminal, signal: closed.signal });
 			if (res.destroyed) return;
 			if (output) return sendJson(res, 200, output);
 			// No decision: the computer's own prompt answers.

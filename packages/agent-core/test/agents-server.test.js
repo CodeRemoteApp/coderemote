@@ -125,6 +125,31 @@ test('a permission held by the hook is answered from the phone', async () => {
 	ws.close();
 });
 
+test('a Codex approval stays answerable when another Bash command in the turn finishes', { timeout: 5000 }, async (t) => {
+	const session = 'parallel-bash';
+	const { ws, frames, next } = await watch();
+	const abort = new AbortController();
+	t.after(() => { abort.abort(); ws.terminate(); });
+	ws.send(JSON.stringify({ type: 'presence', foreground: true, session }));
+	for (let i = 0; i < 100 && !server.clientShows({ session }); i++) await new Promise((resolve) => setTimeout(resolve, 10));
+	assert.equal(server.clientShows({ session }), true);
+
+	const query = { agent: 'codex' };
+	const tool = { turn_id: 'turn', tool_name: 'Bash' };
+	const held = hook(ev(session, 'PermissionRequest', { ...tool, tool_input: { command: 'pwd' } }), { query, signal: abort.signal }).catch(() => null);
+	const { request } = await next((m) => m.type === 'request' && m.request.session === session);
+	for (const name of ['PostToolUse', 'PostToolUseFailure']) {
+		await hook(ev(session, name, { ...tool, tool_use_id: name, tool_input: { command: 'ls' } }), { query });
+	}
+	await next((m) => m.type === 'entry' && m.session === session && m.entry.toolUseId === 'PostToolUseFailure');
+	assert.equal(frames.some((m) => m.type === 'request_resolved' && m.request === request.id), false);
+	const { sessions } = await api('GET', '/api/agents/sessions');
+	assert.equal(sessions.find((s) => s.id === session).state, 'waiting');
+
+	await api('POST', '/api/agents/answer', { body: { request: request.id, behavior: 'deny' } });
+	assert.deepEqual(await (await held).json(), { hookSpecificOutput: { hookEventName: 'PermissionRequest', decision: { behavior: 'deny' } } });
+});
+
 test('the hook going away withdraws the request', async () => {
 	const { ws, next } = await watch();
 	const abort = new AbortController();

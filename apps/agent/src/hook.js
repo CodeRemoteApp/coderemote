@@ -82,6 +82,7 @@ export function deliverHook({ port, terminal, agent, secret, body, wait }) {
 	return new Promise((resolve) => {
 		const query = new URLSearchParams({ agent });
 		if (terminal) query.set('terminal', terminal);
+		else if (agent === 'codex') query.set('pid', String(process.pid));
 		const req = http.request({
 			host: '127.0.0.1',
 			port,

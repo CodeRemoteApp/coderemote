@@ -91,6 +91,16 @@ async function workingDirs(pids) {
 // Processes a terminal runs things in; a listener below one was started from a terminal.
 const WINDOWS_SHELLS = new Set(['cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash.exe', 'wsl.exe', 'windowsterminal.exe', 'openconsole.exe']);
 
+async function windowsProcessTable() {
+	const query = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress';
+	const json = await run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query]);
+	const table = new Map();
+	for (const p of [JSON.parse(json || '[]')].flat()) {
+		table.set(p.ProcessId, { ppid: p.ParentProcessId, name: p.Name, tty: null, command: p.CommandLine });
+	}
+	return table;
+}
+
 /**
  * Windows: listening sockets from netstat (fast, where Get-NetTCPConnection takes seconds) and
  * the process table from CIM. netstat translates its LISTENING column, so a listener is told by
@@ -98,16 +108,11 @@ const WINDOWS_SHELLS = new Set(['cmd.exe', 'powershell.exe', 'pwsh.exe', 'bash.e
  * to an agent that isn't elevated, which stands in for lsof's -u filter.
  */
 async function windowsListeners() {
-	const query = 'Get-CimInstance Win32_Process | Select-Object ProcessId,ParentProcessId,Name,CommandLine | ConvertTo-Json -Compress';
-	const [v4, v6, json] = await Promise.all([
+	const [v4, v6, table] = await Promise.all([
 		run('netstat', ['-ano', '-p', 'TCP']),
 		run('netstat', ['-ano', '-p', 'TCPv6']),
-		run('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', query]),
+		windowsProcessTable(),
 	]);
-	const table = new Map();
-	for (const p of [JSON.parse(json || '[]')].flat()) {
-		table.set(p.ProcessId, { ppid: p.ParentProcessId, name: p.Name, tty: null, command: p.CommandLine });
-	}
 	// No controlling terminals here: a process counts as started from one when a shell is above it.
 	for (const proc of table.values()) {
 		for (let p = proc.ppid, depth = 0; p && depth < 64; p = table.get(p)?.ppid, depth++) {
@@ -171,6 +176,13 @@ function sessionOf(pid, table, shells) {
 		if (shells.has(p)) return shells.get(p);
 	}
 	return null;
+}
+
+/** Finds a hook's terminal by process ancestry when the hook didn't inherit its environment. */
+export async function processTerminal(pid, shells) {
+	if (!Number.isInteger(pid) || pid <= 1 || !shells.size) return null;
+	const table = await (isWindows ? windowsProcessTable() : processTable()).catch(() => null);
+	return table ? sessionOf(pid, table, shells) : null;
 }
 
 /**

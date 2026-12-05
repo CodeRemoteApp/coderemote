@@ -29,6 +29,7 @@ before(async () => {
 	// Records where and how it was started, then stays up like Claude Code would.
 	fakeClaude = path.join(tmp, 'fake claude');
 	fakeCodex = path.join(tmp, 'fake codex');
+	const codexHelp = ['      --no-daemon', '      --no-alt-screen'];
 	if (isWindows) {
 		// A batch file, like npm's claude.cmd, in front of a script doing the same.
 		const script = path.join(tmp, 'fake-claude.mjs');
@@ -36,12 +37,12 @@ before(async () => {
 		await fs.writeFile(script, `import fs from 'node:fs';\nfs.writeFileSync(${JSON.stringify(tmp)} + '/launched-' + process.pid, ${record});\nsetTimeout(() => {}, 30_000);\n`);
 		fakeClaude += '.cmd';
 		fakeCodex += '.cmd';
-		for (const [file, help] of [[fakeClaude, 'Usage: codex'], [fakeCodex, '      --no-daemon']]) {
-			await fs.writeFile(file, `@if "%~1"=="--help" (\r\n@echo ${help}\r\n@exit /b 0\r\n)\r\n@"${process.execPath}" "${script}" %*\r\n`);
+		for (const [file, help] of [[fakeClaude, ['Usage: codex']], [fakeCodex, codexHelp]]) {
+			await fs.writeFile(file, `@if "%~1"=="--help" (\r\n${help.map((line) => `@echo ${line}`).join('\r\n')}\r\n@exit /b 0\r\n)\r\n@"${process.execPath}" "${script}" %*\r\n`);
 		}
 	} else {
-		for (const [file, help] of [[fakeClaude, 'Usage: codex'], [fakeCodex, '      --no-daemon']]) {
-			await fs.writeFile(file, `#!/bin/sh\nif [ "$1" = --help ]; then printf '%s\\n' '${help}'; exit 0; fi\n{ pwd; echo "classic=$CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"; for a in "$@"; do echo "$a"; done; } > "${tmp}/launched-$$"\nexec sleep 30\n`, { mode: 0o755 });
+		for (const [file, help] of [[fakeClaude, ['Usage: codex']], [fakeCodex, codexHelp]]) {
+			await fs.writeFile(file, `#!/bin/sh\nif [ "$1" = --help ]; then printf '%s\\n' '${help.join('\n')}'; exit 0; fi\n{ pwd; echo "classic=$CLAUDE_CODE_DISABLE_ALTERNATE_SCREEN"; for a in "$@"; do echo "$a"; done; } > "${tmp}/launched-$$"\nexec sleep 30\n`, { mode: 0o755 });
 		}
 	}
 	hub = new AgentHub({ startTimeout: 300, transcript: async () => [] });
@@ -219,7 +220,7 @@ test('finds a previous Codex conversation without hooks and resumes it just once
 	].map((r) => JSON.stringify(r)).join('\n') + '\n');
 	const codexHub = new AgentHub();
 	const other = createAgentServer({
-		token, root, codexHome, claudeHome: path.join(tmp, 'empty-claude'),
+		token, root, hookSecret, codexHome, claudeHome: path.join(tmp, 'empty-claude'),
 		codexCommand: fakeCodex, pluginInstalled: async () => true, agents: codexHub,
 	});
 	await new Promise((r) => other.listen(0, '127.0.0.1', r));
@@ -240,21 +241,25 @@ test('finds a previous Codex conversation without hooks and resumes it just once
 	assert.deepEqual(results.map((res) => res.status).sort(), [200, 409]);
 	const launched = await results.find((res) => res.ok).json();
 	assert.equal(launched.session.title, recent.title);
+	assert.equal(launched.session.resumePending, true);
+	const prompt = () => fetch(`${url}/prompt`, {
+		method: 'POST', headers, body: JSON.stringify({ session: id, text: 'Continue here' }),
+	});
+	assert.equal((await prompt()).status, 409);
 	const timeline = await (await fetch(`${url}/timeline?session=${id}`, { headers })).json();
 	assert.deepEqual(timeline.entries.map(({ kind, text }) => [kind, text]), [
 		['prompt', 'Continue this'], ['assistant', 'This answer was saved.'],
 	]);
 	const [cwd, , ...args] = await launchedArgs();
 	assert.equal(await fs.realpath(cwd), await fs.realpath(dir));
-	assert.deepEqual(args, ['--no-daemon', 'resume', id, '-a', 'on-request']);
+	assert.deepEqual(args, ['--no-daemon', 'resume', id, '--no-alt-screen', '-a', 'on-request']);
 	assert.deepEqual(await sessions('recent'), []);
 
 	// Ratatui can split the banner across writes and use cursor movement instead of spaces.
 	codexHub.terminalOutput(launched.terminal, Buffer.from('\x1b[1mThis conversation is open in another app\x1b[0m'));
 	codexHub.terminalOutput(launched.terminal, Buffer.from('\x1b[3;4HClose it there and press R\x1b[1Cto continue here.'));
 	assert.equal((await sessions('sessions'))[0].resumeConflict, true);
-	const prompt = await fetch(`${url}/prompt`, { method: 'POST', headers, body: JSON.stringify({ session: id, text: 'Do not type into the retry screen' }) });
-	assert.equal(prompt.status, 409);
+	assert.equal((await prompt()).status, 409);
 	assert.equal((await resume('1a1a1a1a-1111-4222-8333-444455556666')).status, 409);
 	assert.equal(codexHub.session(id).terminal, launched.terminal);
 
@@ -264,9 +269,19 @@ test('finds a previous Codex conversation without hooks and resumes it just once
 	assert.notEqual(retried.terminal, launched.terminal);
 	assert.equal(retried.session.id, id);
 	assert.equal(retried.session.resumeConflict, undefined);
+	assert.equal(retried.session.resumePending, true);
 	await launchedArgs();
 	const terminals = await (await fetch(url.replace('/agents', '/term'), { headers })).json();
 	assert.deepEqual(terminals.sessions.map((term) => term.id), [retried.terminal]);
+	const report = (pid) => fetch(`${url}/hook?agent=codex&pid=${pid}`, {
+		method: 'POST', headers: { [HOOK_SECRET_HEADER]: hookSecret },
+		body: JSON.stringify({ cwd: dir, session_id: id, hook_event_name: 'SessionStart', source: 'resume' }),
+	});
+	assert.equal((await report(process.pid)).status, 200);
+	assert.equal((await sessions('sessions'))[0].resumePending, true);
+	assert.equal((await report(terminals.sessions[0].pid)).status, 200);
+	assert.equal((await sessions('sessions'))[0].resumePending, undefined);
+	assert.equal((await prompt()).status, 200);
 });
 
 test('a resume that comes back under a new id replaces its placeholder', async () => {
@@ -343,7 +358,20 @@ test('without the plugin, says how to set it up instead of starting a session th
 	other.close();
 });
 
-test('starts older Codex without --no-daemon; its first event replaces the placeholder', async () => {
+test('starts a new Codex session inline when Codex supports it', async (t) => {
+	const codex = createAgentServer({ token, root, hookSecret, codexCommand: fakeCodex, pluginInstalled: async () => true });
+	await new Promise((r) => codex.listen(0, '127.0.0.1', r));
+	t.after(async () => { await codex.killAllSessions(); codex.close(); });
+	const res = await fetch(`http://127.0.0.1:${codex.address().port}/api/agents/sessions`, {
+		method: 'POST', headers: { authorization: `Bearer ${token}` },
+		body: JSON.stringify({ agent: 'codex', model: 'test-model' }),
+	});
+	assert.equal(res.status, 200);
+	const [, , ...args] = await launchedArgs();
+	assert.deepEqual(args, ['--no-daemon', '--no-alt-screen', '-m', 'test-model', '-a', 'on-request']);
+});
+
+test('starts older Codex without unsupported terminal flags; its first event replaces the placeholder', async () => {
 	const codex = createAgentServer({ token, root, hookSecret, codexCommand: fakeClaude, pluginInstalled: async () => true, agents: hub });
 	await new Promise((r) => codex.listen(0, '127.0.0.1', r));
 	const url = `http://127.0.0.1:${codex.address().port}`;

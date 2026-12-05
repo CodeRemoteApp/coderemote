@@ -620,9 +620,10 @@ starting, error, capabilities, permissionMode, model, reasoningEffort, permissio
 `reasoningEffort` and `permissionProfile` are optional settings reported by Codex's thread.
 `historyMissing` is true when a restored Claude session's transcript could not be read.
 `turnStartedAt` is the start of the current turn, or null while no turn is running.
-`resumeConflict` is true when a Codex resume found another writer. `canReplaceCodexTerminal`
-is true while the session is in a dedicated Codex terminal started by this agent. These fields
-are optional.
+`resumePending` is true while the agent waits for the local Codex terminal to open the conversation.
+`resumeConflict` is true when that terminal found another writer. Prompts and session keys are
+refused in either case. `canReplaceCodexTerminal` is true while the session is in a dedicated
+Codex terminal started by this agent. These fields are optional.
 `agent` is `"claude"` or `"codex"`. `capabilities` is `{ approvals, alwaysAllow, keys }`: `approvals`
 `"parallel"` (Claude Code: its own prompt stays open alongside, whichever side answers first wins)
 or `"presence"` (Codex: its own prompt shows only once the agent declines, so the agent holds a
@@ -643,6 +644,7 @@ the session's terminal, so it also follows Shift+Tab pressed at the computer.
 
 Entries are append-only, numbered by `seq` (increasing per session), and the agent keeps the
 latest 500 of each session. Each is `{ seq, time, kind, ... }`:
+Codex prompts and replies can include `turnId` when available from the hook or rollout.
 
 | `kind` | Fields |
 | --- | --- |
