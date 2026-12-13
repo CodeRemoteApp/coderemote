@@ -35,6 +35,7 @@ import { requiresGrant, routeClass, terminalNeedsGrant } from './presence.js';
 import { createSealedGateway, TICKET_SCOPES } from './e2e-http.js';
 import { acceptSealedSocket, SealedClose } from './e2e-socket.js';
 import { draftCommitMessage } from './commit-message.js';
+import { IconFinder } from './icon.js';
 import { TunnelHandoff } from './handoff.js';
 import { LANDING_HTML } from './landing.js';
 import { lanAddresses as defaultLanAddresses } from './lan.js';
@@ -251,6 +252,9 @@ export function createAgentServer({
 }) {
 	const handoff = new TunnelHandoff({ token, mint: tunnelToken });
 	const sandbox = new Sandbox(root);
+	// Found ahead of the first /api/info, so that answer already carries it.
+	const icons = new IconFinder(sandbox.root);
+	icons.refresh();
 	const replacingCodex = new Set();
 	const sessions = new SessionManager({
 		onExit: (id) => agents.terminalExited(id),
@@ -707,6 +711,8 @@ export function createAgentServer({
 			agentId,
 			// Null until the tunnel is hosted (an agent started offline connects it later).
 			tunnel: tunnelUrl() ? { url: tunnelUrl() } : null,
+			// A logo, app icon or favicon in the shared folder; clients fetch it with /api/fs/read.
+			icon: await icons.current(),
 		}),
 
 		[Routes.e2eTicket]: async (url, req) => {

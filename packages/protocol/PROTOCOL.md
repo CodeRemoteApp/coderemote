@@ -397,7 +397,7 @@ with 400 (bad input), 401, 403 (outside the shared folder, `EACCES`/`EPERM`), 40
 
 | Route | Request | Response |
 | --- | --- | --- |
-| `GET /api/info` | | `{ protocol, minClientProtocol, version, hostname, platform, root, user, shell, lan, agentId, tunnel, e2e, devices }` (see [Compatibility](#compatibility), [Local network](#local-network)) |
+| `GET /api/info` | | `{ protocol, minClientProtocol, version, hostname, platform, root, user, shell, lan, agentId, tunnel, e2e, devices, icon }` (see [Compatibility](#compatibility), [Local network](#local-network), [Folder icon](#folder-icon)) |
 | `GET /api/fs/list?path=` | | `{ path, entries: [{ name, type, size, mtime, target? }] }` |
 | `GET /api/fs/stat?path=` | | `{ path, name, type, size, mtime, target? }` |
 | `GET /api/fs/read?path=` | | raw bytes; one `Range: bytes=…` gets 206 with that part (416 past the end), so media streams; video and audio files carry their media type |
@@ -408,6 +408,18 @@ with 400 (bad input), 401, 403 (outside the shared folder, `EACCES`/`EPERM`), 40
 
 `type` is `dir | file | symlink | other`; for symlinks `target` is the resolved kind or `broken`.
 `mtime` is milliseconds since the epoch.
+
+### Folder icon
+
+`icon` in `GET /api/info` is the shared folder's likeliest logo, `{ path, size, mtime }` with
+`path` relative to the root, or `null` when nothing looks like one (added within v4: older agents
+omit it). A client fetches it with `GET /api/fs/read` and can keep its copy while `mtime` stays
+the same. The agent walks the folder up to 6 levels deep without following links, skipping hidden
+folders other than `.github`, dependencies and build output, and ranks PNG, JPEG, ICO and WebP
+files of 100 bytes to 2 MB: a `logo`/`icon` at the top or under `.github`, then a PNG in an
+`.appiconset`, a `favicon`/`apple-touch-icon`, an Android `mipmap-*/ic_launcher`, then any other
+`logo`/`icon`; within a rank the shallowest, then one not named as a dark or tinted variant, then
+the largest. SVG isn't offered. The answer is kept for 5 minutes.
 
 ### Search
 
