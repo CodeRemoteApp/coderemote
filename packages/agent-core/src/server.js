@@ -36,6 +36,8 @@ import { createSealedGateway, TICKET_SCOPES } from './e2e-http.js';
 import { acceptSealedSocket, SealedClose } from './e2e-socket.js';
 import { draftCommitMessage } from './commit-message.js';
 import { IconFinder } from './icon.js';
+import { isSubagentId, listSubagents, readSubagent } from './subagents.js';
+import { listCodexSubagents, readCodexSubagent } from './codex-subagents.js';
 import { TunnelHandoff } from './handoff.js';
 import { LANDING_HTML } from './landing.js';
 import { lanAddresses as defaultLanAddresses } from './lan.js';
@@ -560,6 +562,28 @@ export function createAgentServer({
 	const installs = preview ? new InstallLinks({ preview }) : null;
 
 	/** The commands and skill mentions `session`'s coding agent accepts (see commands.js). */
+	/**
+	 * The transcript whose subagents a request asks about, `{ agent, file }`: a live session's, or
+	 * with `savedClaudeDirectory` or `savedCodexDirectory` a saved conversation's (as for the
+	 * timeline). `file` is null before a live session has one.
+	 */
+	async function subagentTranscript(url) {
+		const id = url.searchParams.get('session') ?? '';
+		const savedClaude = url.searchParams.get('savedClaudeDirectory');
+		const savedCodex = url.searchParams.get('savedCodexDirectory');
+		const savedDirectory = savedClaude ?? savedCodex;
+		if (savedDirectory !== null) {
+			const agent = savedClaude !== null ? 'claude' : 'codex';
+			if (!isResumeId(id) || !path.isAbsolute(savedDirectory)) throw new HttpError(400, 'a saved session id and directory are required');
+			const history = await resumeTranscript({ agent, cwd: await sandbox.resolve(savedDirectory), id, claudeHome, codexHome });
+			if (!history) throw new HttpError(404, 'The agent no longer has the saved transcript for this conversation.');
+			return { agent, file: history.file };
+		}
+		if (!agents.session(id)) throw new HttpError(404, 'no such session');
+		await agents.ready(id);
+		return agents.transcript(id);
+	}
+
 	function sessionCommands(session) {
 		return listCommands({ agent: session.agent, cwd: session.cwd || sandbox.root, home, codexHome });
 	}
@@ -1157,6 +1181,33 @@ export function createAgentServer({
 			if (!session) throw new HttpError(404, 'no such session');
 			const found = await listHistory({ agent: session.agent, cwd: session.cwd || sandbox.root, home, claudeHome, codexHome });
 			return { sessions: found.filter((h) => h.id !== session.id) };
+		},
+
+		[Routes.agentsSubagents]: async (url) => {
+			const { agent, file } = await subagentTranscript(url);
+			if (!file) return { subagents: [] };
+			return { subagents: agent === 'codex' ? await listCodexSubagents(file, codexHome) : agent === 'claude' ? await listSubagents(file) : [] };
+		},
+
+		[Routes.agentsSubagent]: async (url) => {
+			const agent = url.searchParams.get('agent');
+			if (!isSubagentId(agent)) throw new HttpError(400, 'agent must be a subagent id');
+			const number = (name) => {
+				const raw = url.searchParams.get(name);
+				return raw === null ? null : Math.max(0, parseInt(raw, 10) || 0);
+			};
+			const { agent: kind, file } = await subagentTranscript(url);
+			const options = { after: number('after'), before: number('before'), limit: number('limit') };
+			if (kind === 'codex') {
+				const read = file && await readCodexSubagent(file, codexHome, agent, options);
+				if (!read) throw new HttpError(404, 'no such subagent');
+				return read;
+			}
+			const transcript = kind === 'claude' ? file : null;
+			const read = await readSubagent(transcript, agent, options);
+			if (!read) throw new HttpError(404, 'no such subagent');
+			const found = (await listSubagents(transcript)).find((a) => a.id === agent);
+			return { ...read, finished: found?.finished ?? false };
 		},
 
 		[Routes.agentsRecent]: async () => ({

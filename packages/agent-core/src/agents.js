@@ -430,6 +430,12 @@ export class AgentHub extends EventEmitter {
 		return this.#sessions.get(id)?.toJSON() ?? null;
 	}
 
+	/** A session's agent and transcript (Claude Code's, or Codex's rollout); file null before it is known. */
+	transcript(id) {
+		const s = this.#sessions.get(id);
+		return s ? { agent: s.agent, file: s.transcriptPath ?? null } : null;
+	}
+
 	/** Where a session runs: `terminal` is one of the agent's terminals, null for one started outside Code Remote. */
 	host(id) {
 		const s = this.#sessions.get(id);

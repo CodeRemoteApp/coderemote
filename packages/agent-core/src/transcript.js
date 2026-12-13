@@ -23,14 +23,17 @@ function isTyped(text) {
 	return t && !t.startsWith('<command-') && !t.startsWith('<local-command') && !t.startsWith('[Request interrupted');
 }
 
-/** Timeline fields (without seq) from one transcript record. */
-function* entriesOf(record) {
+/**
+ * Timeline fields (without seq) from one transcript record. `sidechain` reads a subagent's own
+ * transcript, all of whose records are marked as one.
+ */
+export function* entriesOf(record, { sidechain = false } = {}) {
 	// Claude Code names the conversation itself; the Claude apps show that name.
 	if (record?.type === 'ai-title' && typeof record.aiTitle === 'string' && record.aiTitle.trim()) {
 		yield { time: 0, kind: 'title', text: record.aiTitle.trim() };
 		return;
 	}
-	if (!record || record.isSidechain || record.isMeta) return;
+	if (!record || (record.isSidechain && !sidechain) || record.isMeta) return;
 	const time = Date.parse(record.timestamp) || 0;
 	const content = record.message?.content;
 	if (record.type === 'user') {

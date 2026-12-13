@@ -71,6 +71,8 @@ export const Routes = Object.freeze({
 	agentsCommands: 'GET /api/agents/commands',
 	agentsHistory: 'GET /api/agents/history',
 	agentsRecent: 'GET /api/agents/recent',
+	agentsSubagents: 'GET /api/agents/subagents',
+	agentsSubagent: 'GET /api/agents/subagent',
 	buildsSchemes: 'GET /api/builds/schemes',
 	buildsStart: 'POST /api/builds',
 	buildsCurrent: 'GET /api/builds/current',

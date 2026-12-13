@@ -621,6 +621,8 @@ transcript (with new `seq` numbers above the old ones), so clients reload it.
 | `GET /api/agents/commands?session=` | | `{ commands: [command] }`; 404 for an unknown session, see [Commands](#commands) |
 | `GET /api/agents/history?session=` | | `{ sessions: [earlier] }`; 404 for an unknown session, see [History](#history) |
 | `GET /api/agents/recent` | | `{ sessions: [recent] }`; see [History](#history) |
+| `GET /api/agents/subagents?session=` | | `{ subagents: [subagent] }`; see [Subagents](#subagents) |
+| `GET /api/agents/subagent?session=&agent=&limit=&before=&after=` | | `{ entries: [entry], next, more, finished }`; see [Subagents](#subagents) |
 | `POST /api/agents/keys` | `{ session, action, command?, args? }` | `{}` |
 | `POST /api/agents/stop` | `{ session }` | `{}`; see [Stopping and forgetting](#stopping-and-forgetting) |
 | `POST /api/agents/forget` | `{ session }` | `{}`; see [Stopping and forgetting](#stopping-and-forgetting) |
@@ -782,6 +784,38 @@ Each entry has the history fields above plus `agent` (`claude` or `codex`) and t
 `cwd` to pass to the launch route with `resume: id`. Sessions known to be open are excluded
 and remain available in the live session list. The timeline can read a resumed conversation's
 stored messages before the agent's first hook. Older agents answer 404.
+
+### Subagents
+
+A Claude Code session's subagents (the `Agent` tool, and skills it runs in the background) each
+hold a conversation of their own, which Claude Code writes next to the session's transcript. A
+Codex session's subagents (threads it spawns, and `/review`) are threads with rollouts of their
+own; Codex's guardian reviews of commands aren't listed. Both routes take `savedClaudeDirectory`,
+or `savedCodexDirectory` for Codex, as the timeline does, for a saved conversation. 404 for an
+unknown session; older agents answer 404, and agents before Codex support list none for Codex.
+
+`GET /api/agents/subagents?session=` lists them, oldest first. Each is `{ id, parentId, toolUseId,
+type, description, name, model, finished, background, depth, startedAt, updatedAt, size }`:
+
+- `parentId` is the subagent whose call started this one (a subagent can start its own), null when
+  the session started it. `toolUseId` is that call's `toolUseId` in the parent's timeline, null for
+  a skill run in the background, which no tool call starts. `depth` is 1 for the session's own.
+- `type` is the kind of agent (`Explore`, `general-purpose`, …; for Codex its role, else `review`,
+  `thread_spawn`, …), `description` what it was asked to do in a few words (Codex: the first line
+  of its first prompt), `name` the skill's or agent's name (Codex: its nickname) when it has one
+  (all may be null). A Codex subagent's `id` is its thread id; `toolUseId` is the call whose output
+  names that thread, when there is one.
+- `finished` is false while it runs (or if it stopped without finishing); `background` says it
+  runs while the session goes on. Times are in milliseconds, `size` the bytes of its transcript.
+
+`GET /api/agents/subagent?session=&agent=` reads one's conversation in the timeline's format
+(prompts, replies, tools and their results; no requests: the session asks for those), in pages
+from the newest: `limit` entries (default and at most 500), never splitting the entries of one
+transcript record, so a page may hold a few more. `seq` grows through the conversation but isn't
+contiguous. `more` says whether older entries are left: pass the oldest `seq` held as `before` for
+the page before it (its `next` is null). Pass `next` back as `after` to get only the entries
+written since; with `finished` false, poll for more. 400 for an invalid `agent`, 404 for one the
+session doesn't have.
 
 ### Stopping and forgetting
 

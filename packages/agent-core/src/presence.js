@@ -65,6 +65,8 @@ const CLASSES = {
 	[Routes.agentsCommands]: FREE,
 	[Routes.agentsHistory]: FREE,
 	[Routes.agentsRecent]: FREE,
+	[Routes.agentsSubagents]: FREE,
+	[Routes.agentsSubagent]: FREE,
 	[Routes.buildsSchemes]: FREE,
 	[Routes.buildsStart]: TERMINAL,
 	[Routes.buildsCurrent]: FREE,
