@@ -18,8 +18,8 @@
 
 <p align="center">
   <a href="https://apps.apple.com/app/code-remote-ai-mobile-ide/id6827182814"><b>App Store</b></a> ·
-  <a href="https://coderemoteapp.github.io/web/"><b>Website</b></a> ·
-  <a href="https://coderemoteapp.github.io/web/docs/"><b>Docs</b></a>
+  <a href="https://coderemote.bythanh.dev"><b>Website</b></a> ·
+  <a href="https://coderemote.bythanh.dev/docs/"><b>Docs</b></a>
 </p>
 
 ---
